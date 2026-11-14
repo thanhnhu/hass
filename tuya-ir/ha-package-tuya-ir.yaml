@@ -69,19 +69,15 @@ automation:
       # Temperature frames already carry the power-on bit, so reusing one turns the
       # unit on *and* applies the right temperature. The standalone dieuhoa_bat frame
       # is stale as soon as the AC's state moves on, so it is deliberately not used.
-      - action: tuya_ir.send_code
-        continue_on_error: true
+      # Fire-and-forget: Hub ESP-12F + Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
+      - action: script.turn_on
+        target:
+          entity_id: script.ir_gui_ma
         data:
-          code: >
-            {{ 'dieuhoa_' ~ (states('input_number.dieuhoa_temp') | int) ~ 'c'
-               if is_state('input_boolean.dieuhoa_power', 'on') else 'dieuhoa_tat' }}
-      # Phát song song qua ESP32-S3
-      - action: esphome.esphome_esp32_s3_send_ir_code
-        continue_on_error: true
-        data:
-          code: >
-            {{ 'dieuhoa_' ~ (states('input_number.dieuhoa_temp') | int) ~ 'c'
-               if is_state('input_boolean.dieuhoa_power', 'on') else 'dieuhoa_tat' }}
+          variables:
+            code: >
+              {{ 'dieuhoa_' ~ (states('input_number.dieuhoa_temp') | int) ~ 'c'
+                 if is_state('input_boolean.dieuhoa_power', 'on') else 'dieuhoa_tat' }}
 
   - id: tuya_ir_dieuhoa_temp
     alias: Điều hoà - Gửi mã khi đổi nhiệt độ
@@ -109,15 +105,13 @@ automation:
                 target:
                   entity_id: input_boolean.dieuhoa_power
         default:
-          - action: tuya_ir.send_code
-            continue_on_error: true
+          # Fire-and-forget: Hub ESP-12F + Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
+          - action: script.turn_on
+            target:
+              entity_id: script.ir_gui_ma
             data:
-              code: "dieuhoa_{{ states('input_number.dieuhoa_temp') | int }}c"
-          # Phát song song qua ESP32-S3
-          - action: esphome.esphome_esp32_s3_send_ir_code
-            continue_on_error: true
-            data:
-              code: "dieuhoa_{{ states('input_number.dieuhoa_temp') | int }}c"
+              variables:
+                code: "dieuhoa_{{ states('input_number.dieuhoa_temp') | int }}c"
 
   - id: tuya_ir_dieuhoa_mode
     alias: Điều hoà - Gửi mã khi đổi chế độ
@@ -132,19 +126,15 @@ automation:
              and trigger.from_state.state not in ['unknown', 'unavailable']
              and trigger.to_state.state not in ['unknown', 'unavailable'] }}
     actions:
-      - action: tuya_ir.send_code
-        continue_on_error: true
+      # Fire-and-forget: Hub ESP-12F + Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
+      - action: script.turn_on
+        target:
+          entity_id: script.ir_gui_ma
         data:
-          code: >
-            {% set m = {'Lạnh': 'lanh', 'Khô': 'kho', 'Quạt': 'quat', 'Auto': 'auto'} %}
-            dieuhoa_mode_{{ m[states('input_select.dieuhoa_mode')] }}
-      # Phát song song qua ESP32-S3
-      - action: esphome.esphome_esp32_s3_send_ir_code
-        continue_on_error: true
-        data:
-          code: >
-            {% set m = {'Lạnh': 'lanh', 'Khô': 'kho', 'Quạt': 'quat', 'Auto': 'auto'} %}
-            dieuhoa_mode_{{ m[states('input_select.dieuhoa_mode')] }}
+          variables:
+            code: >
+              {% set m = {'Lạnh': 'lanh', 'Khô': 'kho', 'Quạt': 'quat', 'Auto': 'auto'} %}
+              dieuhoa_mode_{{ m[states('input_select.dieuhoa_mode')] }}
 
   - id: tuya_ir_quat_xoay
     alias: Quạt - Gửi mã xoay
@@ -159,15 +149,13 @@ automation:
              and trigger.from_state.state in ['on', 'off']
              and trigger.to_state.state in ['on', 'off'] }}
     actions:
-      - action: tuya_ir.send_code
-        continue_on_error: true
+      # Fire-and-forget: Hub ESP-12F + Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
+      - action: script.turn_on
+        target:
+          entity_id: script.ir_gui_ma
         data:
-          code: quat_xoay_toggle
-      # Phát song song qua ESP32-S3
-      - action: esphome.esphome_esp32_s3_send_ir_code
-        continue_on_error: true
-        data:
-          code: quat_xoay_toggle
+          variables:
+            code: quat_xoay_toggle
 
   # The fan only has relative speed codes, so the direction of the change decides
   # which one to send.
@@ -185,38 +173,54 @@ automation:
              and trigger.from_state.state not in ['unknown', 'unavailable']
              and trigger.to_state.state not in ['unknown', 'unavailable'] }}
     actions:
-      - action: tuya_ir.send_code
-        continue_on_error: true
+      # Fire-and-forget: Hub ESP-12F + Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
+      - action: script.turn_on
+        target:
+          entity_id: script.ir_gui_ma
         data:
-          code: >
-            {{ 'quat_tang_tocdo'
-               if (trigger.to_state.state | float) > (trigger.from_state.state | float)
-               else 'quat_giam_tocdo' }}
-      # Phát song song qua ESP32-S3
-      - action: esphome.esphome_esp32_s3_send_ir_code
-        continue_on_error: true
-        data:
-          code: >
-            {{ 'quat_tang_tocdo'
-               if (trigger.to_state.state | float) > (trigger.from_state.state | float)
-               else 'quat_giam_tocdo' }}
+          variables:
+            code: >
+              {{ 'quat_tang_tocdo'
+                 if (trigger.to_state.state | float) > (trigger.from_state.state | float)
+                 else 'quat_giam_tocdo' }}
 
 script:
+  # "Bật" while the helper already says on (state drifted, e.g. an IR blaster was unplugged) would
+  # change nothing and send nothing, so re-send the current frame instead.
   dieuhoa_bat:
     alias: Điều hoà - Bật
     icon: mdi:power
     sequence:
-      - action: input_boolean.turn_on
-        target:
-          entity_id: input_boolean.dieuhoa_power
+      - if:
+          - condition: state
+            entity_id: input_boolean.dieuhoa_power
+            state: "on"
+        then:
+          - action: script.dieuhoa_dong_bo
+        else:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.dieuhoa_power
 
   dieuhoa_tat:
     alias: Điều hoà - Tắt
     icon: mdi:power-off
     sequence:
-      - action: input_boolean.turn_off
-        target:
-          entity_id: input_boolean.dieuhoa_power
+      - if:
+          - condition: state
+            entity_id: input_boolean.dieuhoa_power
+            state: "off"
+        then:
+          - action: script.turn_on
+            target:
+              entity_id: script.ir_gui_ma
+            data:
+              variables:
+                code: dieuhoa_tat
+        else:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.dieuhoa_power
 
   dieuhoa_tang_nhiet:
     alias: Điều hoà - Tăng nhiệt độ
@@ -256,6 +260,52 @@ script:
     alias: Điều hoà - Đồng bộ lại
     icon: mdi:sync
     sequence:
-      - action: tuya_ir.send_code
+      - action: script.turn_on
+        target:
+          entity_id: script.ir_gui_ma
         data:
-          code: "dieuhoa_{{ states('input_number.dieuhoa_temp') | int }}c"
+          variables:
+            code: >
+              {{ 'dieuhoa_' ~ (states('input_number.dieuhoa_temp') | int) ~ 'c'
+                 if is_state('input_boolean.dieuhoa_power', 'on') else 'dieuhoa_tat' }}
+
+  # Sends one IR code through every blaster that is online, in parallel: a Tuya S06 that is unplugged
+  # only times out after ~20-30 s and must not delay the others. ESPHome blasters are checked first
+  # because their action is missing ("action not found", which continue_on_error cannot catch) when
+  # the board is offline since HA started or, for the ESP32-S3, runs the voice-assistant firmware.
+  ir_gui_ma:
+    alias: IR - Gửi mã qua mọi bộ phát
+    icon: mdi:remote
+    mode: parallel
+    fields:
+      code:
+        description: Tên mã IR (ví dụ dieuhoa_26c, dieuhoa_tat)
+        example: dieuhoa_26c
+        required: true
+        selector:
+          text:
+    sequence:
+      - parallel:
+          - sequence:
+              - condition: template
+                value_template: >
+                  {{ states('climate.esphome_hub_ir_dieu_hoa_samsung') not in ['unavailable', 'unknown'] }}
+              - action: esphome.esphome_hub_ir_send_ir_code
+                continue_on_error: true
+                data:
+                  code: "{{ code }}"
+          - sequence:
+              - action: tuya_ir.send_code
+                continue_on_error: true
+                data:
+                  code: "{{ code }}"
+          - sequence:
+              - condition: template
+                value_template: >
+                  {{ states.climate | selectattr('entity_id', 'search', 'esp32_s3')
+                     | rejectattr('state', 'in', ['unavailable', 'unknown']) | list | count > 0 }}
+              - action: esphome.esphome_esp32_s3_send_ir_code
+                continue_on_error: true
+                data:
+                  code: "{{ code }}"
+

@@ -1,6 +1,6 @@
 [Unit]
-Description=Voice router (local tools + small local model, Gemini fallback)
-After=network-online.target ollama.service
+Description=Voice router (fast paths + cloud LLM with Home Assistant tools, quota fallback)
+After=network-online.target
 Wants=network-online.target
 
 [Service]

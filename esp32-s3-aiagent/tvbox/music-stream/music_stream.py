@@ -1,32 +1,91 @@
 """YouTube search and MP3 stream for the TV box; runs on a residential IP that YouTube does not block."""
+import glob
 import json
+import os
 import re
+import select
+import shutil
 import subprocess
+import tempfile
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8788
+STALE_EXTRACT_AGE = 1800
+CANDIDATES = 3
+FIRST_AUDIO_TIMEOUT = 20
+ID_RE = re.compile(r"[A-Za-z0-9_-]{6,20}")
+
+
+def clean_stale_extracts():
+    """yt-dlp is a PyInstaller binary that unpacks ~40 MB into $TMPDIR/_MEIxxxx on every run and only
+    removes it on a clean exit. Leftovers from killed runs once filled the service's private /tmp
+    (370 MB), after which every search failed instantly with 404."""
+    for path in glob.glob(os.path.join(tempfile.gettempdir(), "_MEI*")):
+        try:
+            if time.time() - os.path.getmtime(path) > STALE_EXTRACT_AGE:
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def results(source, count):
+    lines = subprocess.run(
+        ["yt-dlp", "--no-warnings", "--no-cache-dir", "--flat-playlist", "--playlist-items", f"1-{count}",
+         "--print", "%(id)s|%(title)s", source],
+        capture_output=True, text=True, timeout=30,
+    ).stdout.strip().splitlines()
+    found = []
+    for line in lines:
+        video_id, _, title = line.partition("|")
+        if ID_RE.fullmatch(video_id):
+            found.append({"id": video_id, "title": title})
+    return found
 
 
 def search(query):
-    lines = subprocess.run(
-        ["yt-dlp", "--no-warnings", "--no-cache-dir", "--flat-playlist", "--print", "%(id)s|%(title)s", f"ytsearch1:{query}"],
-        capture_output=True, text=True, timeout=30,
-    ).stdout.strip().splitlines()
-    if not lines or "|" not in lines[0]:
-        return None
-    video_id, title = lines[0].split("|", 1)
-    return {"id": video_id, "title": title}
+    """Up to CANDIDATES results, best first. No audio probe: /stream falls back to the next one instead."""
+    clean_stale_extracts()
+    # YouTube Music's "songs" tab returns the song itself; plain YouTube search often returns TV shows
+    # or vlogs with the same words in the title (e.g. "hẹn hò" -> a dating show).
+    songs = f"https://music.youtube.com/search?q={urllib.parse.quote_plus(query)}#songs"
+    found = results(songs, CANDIDATES)
+    if len(found) < CANDIDATES:
+        seen = {item["id"] for item in found}
+        found += [item for item in results(f"ytsearch{CANDIDATES}:{query} bài hát", CANDIDATES) if item["id"] not in seen]
+    return found[:CANDIDATES]
 
 
-def probe_audio(video_id):
-    result = subprocess.run(
-        ["yt-dlp", "--no-warnings", "--no-cache-dir", "--get-url",
-         "-f", "bestaudio[ext=m4a]/bestaudio", f"https://www.youtube.com/watch?v={video_id}"],
-        capture_output=True, text=True, timeout=20,
+def start_pipeline(video_id):
+    downloader = subprocess.Popen(
+        ["yt-dlp", "--no-warnings", "--no-cache-dir", "-q", "-f", "bestaudio[ext=m4a]/bestaudio", "-o", "-",
+         f"https://www.youtube.com/watch?v={video_id}"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
-    if result.returncode or not result.stdout.strip():
-        raise RuntimeError("audio source unavailable")
+    encoder = subprocess.Popen(
+        ["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-vn", "-f", "mp3", "-b:a", "128k", "pipe:1"],
+        stdin=downloader.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    downloader.stdout.close()
+    return downloader, encoder
+
+
+def stop_pipeline(processes):
+    # SIGTERM first: a SIGKILLed yt-dlp leaves its 40 MB unpack directory behind in /tmp.
+    for process in processes:
+        process.terminate()
+    for process in processes:
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+
+def first_audio(encoder):
+    """First chunk of encoded audio, or b"" if the source produced nothing within FIRST_AUDIO_TIMEOUT."""
+    ready, _, _ = select.select([encoder.stdout], [], [], FIRST_AUDIO_TIMEOUT)
+    return os.read(encoder.stdout.fileno(), 16384) if ready else b""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -49,42 +108,41 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(url.query).get("q", [""])[0].strip()
             if not query:
                 return self.send_json(400, {"error": "missing q"})
-            result = search(query)
-            if not result:
+            found = search(query)
+            if not found:
                 return self.send_json(404, {"error": "not found"})
-            try:
-                probe_audio(result["id"])
-            except Exception as error:
-                return self.send_json(503, {"error": str(error)})
-            return self.send_json(200, result)
+            return self.send_json(200, {**found[0], "candidates": [item["id"] for item in found]})
         if url.path.startswith("/stream/"):
-            return self.stream(url.path.split("/")[2])
+            alternates = urllib.parse.parse_qs(url.query).get("alt", [""])[0].split(",")
+            return self.stream([url.path.split("/")[2], *alternates])
         self.send_json(404, {"error": "not found"})
 
-    def stream(self, video_id):
-        if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", video_id):
+    def stream(self, video_ids):
+        """Stream the first candidate that actually produces audio; skip blocked/removed videos."""
+        video_ids = [item for item in video_ids if ID_RE.fullmatch(item)][:CANDIDATES]
+        if not video_ids:
             return self.send_json(400, {"error": "bad id"})
-        downloader = subprocess.Popen(
-            ["yt-dlp", "--no-warnings", "--no-cache-dir", "-q", "-f", "bestaudio[ext=m4a]/bestaudio", "-o", "-",
-             f"https://www.youtube.com/watch?v={video_id}"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        )
-        encoder = subprocess.Popen(
-            ["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-vn", "-f", "mp3", "-b:a", "128k", "pipe:1"],
-            stdin=downloader.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        )
-        downloader.stdout.close()
-        self.send_response(200)
-        self.send_header("Content-Type", "audio/mpeg")
-        self.end_headers()
-        try:
-            while chunk := encoder.stdout.read(16384):
-                self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            for process in (encoder, downloader):
-                process.kill()
+        for attempt, video_id in enumerate(video_ids, start=1):
+            processes = start_pipeline(video_id)
+            chunk = first_audio(processes[1])
+            if not chunk:
+                stop_pipeline(processes)
+                print(f"stream {video_id} produced no audio (attempt {attempt}/{len(video_ids)})", flush=True)
+                continue
+            print(f"stream {video_id} playing (attempt {attempt}/{len(video_ids)})", flush=True)
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.end_headers()
+            try:
+                while chunk:
+                    self.wfile.write(chunk)
+                    chunk = processes[1].stdout.read(16384)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                stop_pipeline(processes)
+            return
+        self.send_json(404, {"error": "no playable source"})
 
 
 if __name__ == "__main__":

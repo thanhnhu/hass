@@ -1,0 +1,117 @@
+import asyncio
+import json
+import unittest
+import urllib.error
+from unittest.mock import patch
+
+import stt_proxy
+
+
+class FakeReader:
+    def __init__(self, data):
+        self.stream = asyncio.StreamReader()
+        self.stream.feed_data(data)
+        self.stream.feed_eof()
+
+
+class FakeWriter:
+    def __init__(self):
+        self.data = b""
+
+    def write(self, chunk):
+        self.data += chunk
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def session(*events):
+    return b"".join(stt_proxy.encode_event(*event) for event in events)
+
+
+def replies(raw):
+    out, rest = [], raw
+    while rest:
+        line, rest = rest.split(b"\n", 1)
+        header = json.loads(line)
+        data, rest = json.loads(rest[:header["data_length"]]), rest[header["data_length"]:]
+        out.append((header["type"], data))
+    return out
+
+
+class ProxyTests(unittest.TestCase):
+    def run_session(self, raw):
+        async def go():
+            writer = FakeWriter()
+            await stt_proxy.handle(FakeReader(raw).stream, writer)
+            return replies(writer.data)
+        return asyncio.run(go())
+
+    def setUp(self):
+        stt_proxy._gemini_paused_until = 0
+        stt_proxy.GEMINI_KEY = "k"
+
+    def test_describe_advertises_vietnamese_asr(self):
+        (kind, data), = self.run_session(session(("describe",)))
+        self.assertEqual(kind, "info")
+        self.assertIn("vi", data["asr"][0]["models"][0]["languages"])
+
+    def transcribe_session(self):
+        fmt = {"rate": 16000, "width": 2, "channels": 1}
+        return session(("transcribe", {"language": "vi"}), ("audio-start", fmt),
+                       ("audio-chunk", fmt, b"\x00\x01" * 800), ("audio-stop",))
+
+    def test_gemini_answer_wins_over_parallel_whisper(self):
+        async def whisper(pcm, fmt, language):
+            await asyncio.sleep(0.05)
+            return "whisper text"
+        with patch.object(stt_proxy, "gemini_transcribe", return_value="bật máy lọc") as gemini, \
+                patch.object(stt_proxy, "whisper_transcribe", side_effect=whisper):
+            result = self.run_session(self.transcribe_session())
+        self.assertEqual(result, [("transcript", {"text": "bật máy lọc", "language": "vi"})])
+        self.assertTrue(gemini.call_args.args[0].startswith(b"RIFF"))
+
+    def test_quota_error_falls_back_to_whisper_and_pauses_gemini(self):
+        async def whisper(pcm, fmt, language):
+            return "bật quạt"
+        error = urllib.error.HTTPError("u", 429, "quota", {}, None)
+        with patch.object(stt_proxy, "gemini_transcribe", side_effect=error) as gemini, \
+                patch.object(stt_proxy, "whisper_transcribe", side_effect=whisper):
+            first = self.run_session(self.transcribe_session())
+            second = self.run_session(self.transcribe_session())
+        self.assertEqual(first[0][1]["text"], "bật quạt")
+        self.assertEqual(second[0][1]["text"], "bật quạt")
+        self.assertEqual(gemini.call_count, 1)
+
+    def test_slow_primary_gemini_is_hedged_with_backup_model(self):
+        import time as real_time
+
+        def gemini(wav, model):
+            if model == stt_proxy.GEMINI_MODEL:
+                real_time.sleep(0.5)
+                return "chậm"
+            return "bật quạt xoay"
+
+        async def whisper(pcm, fmt, language):
+            await asyncio.sleep(2)
+            return "whisper"
+        with patch.object(stt_proxy, "HEDGE_AFTER", 0.05), patch.object(stt_proxy, "gemini_transcribe", side_effect=gemini), \
+                patch.object(stt_proxy, "whisper_transcribe", side_effect=whisper):
+            result = self.run_session(self.transcribe_session())
+        self.assertEqual(result[0][1]["text"], "bật quạt xoay")
+
+    def test_total_failure_returns_empty_transcript(self):
+        async def whisper(pcm, fmt, language):
+            raise ConnectionRefusedError
+        with patch.object(stt_proxy, "gemini_transcribe", side_effect=TimeoutError) as gemini, \
+                patch.object(stt_proxy, "whisper_transcribe", side_effect=whisper):
+            result = self.run_session(self.transcribe_session())
+        self.assertEqual(result[0][1]["text"], "")
+        gemini.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

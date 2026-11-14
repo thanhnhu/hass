@@ -1,0 +1,14 @@
+[Unit]
+Description=Wyoming STT proxy (Gemini first, local Whisper fallback)
+After=network-online.target docker.service tailscaled.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/stt-proxy/stt_proxy.py
+EnvironmentFile=/etc/stt-proxy.env
+Restart=always
+RestartSec=5
+DynamicUser=yes
+
+[Install]
+WantedBy=multi-user.target

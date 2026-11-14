@@ -38,6 +38,18 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  - id: answer_spoken
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: follow_up_deadline
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: music_requested
+    type: bool
+    restore_value: no
+    initial_value: 'false'
 
 ota:
   - platform: esphome
@@ -105,24 +117,36 @@ micro_wake_word:
   models:
     - model: hey_jarvis
       id: hey_jarvis_model
-      probability_cutoff: 0.85
+      # 0.85 missed "Hey Jarvis" said over music; clean speech scores 0.88-0.97.
+      probability_cutoff: 0.75
   vad:
   on_wake_word_detected:
     - micro_wake_word.stop: {id: wake_word_detector}
+    # A previous run may still be waiting on Home Assistant; voice_assistant.start would be ignored.
+    - if:
+        condition: voice_assistant.is_running
+        then:
+          - voice_assistant.stop:
+          - wait_until:
+              condition:
+                not: voice_assistant.is_running
+              timeout: 3s
     - switch.template.publish:
         id: listen_commands
         state: ON
+    # "Dạ, em nghe." pre-rendered into MPD's library (assistant/wake.wav) so it plays instantly.
     - homeassistant.action:
-        action: tts.speak
+        action: media_player.play_media
         data:
-          entity_id: tts.piper
-          media_player_entity_id: media_player.tvbox_bluetooth
-          message: "Mình đang nghe."
-          cache: "false"
-    - delay: 4s
+          entity_id: media_player.tvbox_bluetooth
+          media_content_id: assistant/wake.wav
+          media_content_type: music
+    # Open the mic right away: people say "Hey Jarvis, bật ..." in one breath, and waiting ~1.5 s for
+    # the reply to finish lost the command. The mic also hears "Dạ, em nghe"; the router strips it.
     - lambda: |-
         id(continuous_conversation) = true;
         id(speech_detected) = false;
+        id(follow_up_deadline) = millis() + 30000;
     - script.execute: conversation_idle_timeout
     - voice_assistant.start:
         silence_detection: true
@@ -137,11 +161,25 @@ voice_assistant:
   auto_gain: 15dBFS
   on_start:
     - micro_wake_word.stop: {id: wake_word_detector}
+    - script.execute: va_watchdog
+    - lambda: |-
+        id(answer_spoken) = false;
+        id(music_requested) = false;
+  # Status LED: blue = mic open, yellow = thinking, green = answering, red = error, off = idle.
+  on_listening:
+    - script.execute: {id: led, r: 0.0, g: 0.2, b: 1.0}
   on_stt_vad_start:
     - lambda: id(speech_detected) = true;
     - script.stop: conversation_idle_timeout
+  on_stt_vad_end:
+    - script.execute: {id: led, r: 1.0, g: 0.6, b: 0.0}
   on_tts_start:
+    - lambda: |-
+        id(answer_spoken) = true;
+        // The router always answers a music request with "...tìm bài..." (UTF-8 match).
+        id(music_requested) = x.find("tìm bài") != std::string::npos || x.find("Tìm bài") != std::string::npos;
     - lambda: id(response_audio_pending) = true;
+    - script.execute: {id: led, r: 0.0, g: 1.0, b: 0.2}
   on_tts_end:
     - homeassistant.action:
         action: media_player.play_media
@@ -149,34 +187,51 @@ voice_assistant:
           entity_id: media_player.tvbox_bluetooth
           media_content_id: !lambda return x;
           media_content_type: music
-    - delay: 500ms
-    - wait_until:
-        condition:
-          lambda: return id(tvbox_player_state).state == "playing";
-        timeout: 8s
-    - wait_until:
-        condition:
-          lambda: return id(tvbox_player_state).state != "playing";
-        timeout: 30s
-    - delay: 800ms
+    - script.execute:
+        id: wait_speaker_idle
+        start_timeout_ms: 8000
+        expect: "tts_proxy"
+    - script.wait: wait_speaker_idle
     - lambda: id(response_audio_pending) = false;
+    - script.execute: led_off
   on_end:
+    - script.stop: va_watchdog
+    - if:
+        condition:
+          lambda: return !id(response_audio_pending);
+        then:
+          - script.execute: led_off
     - if:
         condition:
           lambda: return id(continuous_conversation);
         then:
           - if:
               condition:
-                lambda: return id(speech_detected);
+                # Keep listening only after a real exchange. When the router stayed silent (Whisper
+                # transcribed fan/AC noise into "subscribe..." boilerplate) there is no answer, and
+                # reopening the mic looped forever with Nghe lệnh stuck on and the wake word disabled.
+                lambda: return id(speech_detected) && id(answer_spoken);
               then:
                 - lambda: id(speech_detected) = false;
                 - script.execute: continue_conversation
               else:
-                - voice_assistant.start:
-                    silence_detection: true
+                - if:
+                    # Nothing to answer yet (silence, noise, or only the speaker's own "Dạ, em nghe"):
+                    # keep listening quietly until 30 s after the mic was opened, then give up.
+                    # Nothing is playing in this case, so the mic cannot record a previous answer.
+                    condition:
+                      lambda: return (int32_t) (id(follow_up_deadline) - millis()) > 2000;
+                    then:
+                      - voice_assistant.start:
+                          silence_detection: true
+                    else:
+                      - lambda: id(continuous_conversation) = false;
+                      - script.stop: conversation_idle_timeout
+                      - switch.turn_off: listen_commands
         else:
           - switch.turn_off: listen_commands
   on_error:
+    - script.execute: led_error
     - script.stop: continue_conversation
     - script.stop: conversation_idle_timeout
     - lambda: id(continuous_conversation) = false;
@@ -197,21 +252,133 @@ voice_assistant:
   conversation_timeout: 300s
 
 script:
+  # Waits until the TV box speaker has started and then finished playing. HA only polls MPD about
+  # every 10 s, so poll_speaker asks HA to refresh the player state while we wait; the mic then
+  # reopens ~1 s after the answer ends instead of up to 10 s later.
+  # `expect` is a substring of the clip we just asked the speaker to play ("tts_proxy" for answers,
+  # "wake.wav" for the wake reply). Waiting for that exact clip, instead of "the speaker is busy",
+  # keeps a song from music-stream (before or after it) from being mistaken for our answer.
+  - id: wait_speaker_idle
+    mode: restart
+    parameters:
+      start_timeout_ms: int
+      expect: string
+    then:
+      - script.execute: poll_speaker
+      - wait_until:
+          condition:
+            lambda: |-
+              return id(tvbox_player_state).state == "playing" &&
+                     id(tvbox_media_id).state.find(expect) != std::string::npos;
+          timeout: !lambda return start_timeout_ms;
+      # Done when our clip stops or something else (e.g. the requested song) replaced it.
+      - wait_until:
+          condition:
+            lambda: |-
+              return id(tvbox_player_state).state != "playing" ||
+                     id(tvbox_media_id).state.find(expect) == std::string::npos;
+          timeout: 60s
+      # Bluetooth audio lags MPD's "stopped" a little; let the last syllable leave the speaker.
+      - delay: 700ms
+      - script.stop: poll_speaker
+
+  - id: poll_speaker
+    mode: restart
+    then:
+      - repeat:
+          count: 90
+          then:
+            - delay: 700ms
+            - homeassistant.action:
+                action: homeassistant.update_entity
+                data:
+                  entity_id: media_player.tvbox_bluetooth
+
   - id: continue_conversation
     mode: restart
     then:
       - wait_until:
           condition:
             lambda: return !id(response_audio_pending);
-          timeout: 40s
-      - delay: 500ms
+          timeout: 70s
+      - delay: 200ms
       - if:
           condition:
-            lambda: return id(continuous_conversation);
+            lambda: return id(continuous_conversation) && !id(music_requested);
           then:
-            - script.execute: conversation_idle_timeout
-            - voice_assistant.start:
-                silence_detection: true
+            - script.execute: open_mic_with_beep
+          else:
+            # The answer was "...đang tìm bài...": a song starts in a few seconds and an open mic would
+            # transcribe the lyrics. Go back to wake word mode; "Hey Jarvis" interrupts the song.
+            - script.execute: end_conversation
+
+  # A run once hung for minutes waiting for speech-to-text (HA never got Whisper's result). While a
+  # run is open the wake word is off and "Nghe lệnh" is ignored, so give every run a hard limit.
+  - id: va_watchdog
+    mode: restart
+    then:
+      - delay: 60s
+      - if:
+          condition: voice_assistant.is_running
+          then:
+            - logger.log:
+                level: WARN
+                format: "Voice assistant run exceeded 60 s, resetting"
+            - script.execute: led_error
+            - script.execute: end_conversation
+
+  - id: end_conversation
+    mode: restart
+    then:
+      - lambda: |-
+          id(continuous_conversation) = false;
+          id(speech_detected) = false;
+      - script.stop: conversation_idle_timeout
+      - script.stop: continue_conversation
+      - if:
+          condition: voice_assistant.is_running
+          then:
+            - voice_assistant.stop:
+      - switch.turn_off: listen_commands
+
+  # Short "tít" on the TV box speaker right before the mic opens, so you know when to talk.
+  # The file lives in MPD's library (tvbox-speaker/music/assistant/beep.wav), so it starts instantly.
+  - id: open_mic_with_beep
+    mode: restart
+    then:
+      - homeassistant.action:
+          action: media_player.play_media
+          data:
+            entity_id: media_player.tvbox_bluetooth
+            media_content_id: assistant/beep.wav
+            media_content_type: music
+      # 140 ms beep plus Bluetooth latency; opening the mic earlier would record the beep itself.
+      - delay: 550ms
+      - lambda: id(follow_up_deadline) = millis() + 30000;
+      - script.execute: conversation_idle_timeout
+      - voice_assistant.start:
+          silence_detection: true
+
+  - id: led
+    mode: restart
+    parameters:
+      r: float
+      g: float
+      b: float
+    then:
+      - light.turn_on: {id: status_led_48, red: !lambda return r;, green: !lambda return g;, blue: !lambda return b;, brightness: 50%, transition_length: 0s}
+
+  - id: led_off
+    mode: restart
+    then:
+      - light.turn_off: {id: status_led_48, transition_length: 0s}
+
+  - id: led_error
+    mode: restart
+    then:
+      - script.execute: {id: led, r: 1.0, g: 0.0, b: 0.0}
+      - delay: 2s
+      - script.execute: led_off
 
   - id: conversation_idle_timeout
     mode: restart
@@ -246,10 +413,52 @@ script:
           then:
             - micro_wake_word.start: {id: wake_word_detector}
 
+# Onboard RGB LED of the ESP32-S3-DevKitC-1 (this board: GPIO48). Only one RMT TX channel is free, so
+# a second strip for GPIO38 (DevKitC v1.1) failed and logged "RMT TX timeout" on every colour change.
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led_48
+    pin: GPIO48
+    num_leds: 1
+    chipset: WS2812
+    rgb_order: GRB
+    default_transition_length: 0s
+
+# BOOT button (GPIO0) on the DevKitC: press to start listening without saying "Hey Jarvis", press again
+# to stop. GPIO0 is a strapping pin, which only matters while the chip resets (do not hold it then).
+binary_sensor:
+  - platform: gpio
+    id: talk_button
+    name: "Nút nghe lệnh"
+    pin:
+      number: GPIO0
+      inverted: true
+      ignore_strapping_warning: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 30ms
+      - delayed_off: 30ms
+    on_press:
+      - if:
+          condition:
+            switch.is_on: listen_commands
+          then:
+            - switch.turn_off: listen_commands
+          else:
+            - switch.turn_on: listen_commands
+
 text_sensor:
   - platform: homeassistant
     id: tvbox_player_state
     entity_id: media_player.tvbox_bluetooth
+  # What the speaker is playing: .../tts_proxy/... (answers), assistant/wake.wav, assistant/beep.wav,
+  # or .../stream/<id> (music). wait_speaker_idle waits for one specific clip.
+  - platform: homeassistant
+    id: tvbox_media_id
+    entity_id: media_player.tvbox_bluetooth
+    attribute: media_content_id
 
 switch:
   - platform: template
@@ -262,8 +471,12 @@ switch:
       - if:
           condition: voice_assistant.connected
           then:
+            # Same continuous conversation as after the wake word: no need to say "Hey Jarvis".
             - micro_wake_word.stop: {id: wake_word_detector}
-            - voice_assistant.start:
+            - lambda: |-
+                id(continuous_conversation) = true;
+                id(speech_detected) = false;
+            - script.execute: open_mic_with_beep
           else:
             - switch.turn_off: listen_commands
     turn_off_action:
@@ -272,7 +485,13 @@ switch:
       - lambda: id(continuous_conversation) = false;
       - lambda: id(speech_detected) = false;
       - voice_assistant.stop:
-      - script.execute: start_wake_word
+      # Re-arm the wake word right away: after stop() the assistant waits ~5 s for Home Assistant
+      # to close the pipeline (AWAITING_RESPONSE), but the mic is already free.
+      - if:
+          condition:
+            switch.is_on: wake_word_enabled
+          then:
+            - micro_wake_word.start: {id: wake_word_detector}
 
   - platform: template
     id: wake_word_enabled

@@ -1,0 +1,18 @@
+[Unit]
+Description=Claude Code runner for voice tasks ("Claude ơi, ...")
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu
+Environment=HOME=/home/ubuntu
+Environment=PATH=/home/ubuntu/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=/etc/claude-runner.env
+ExecStart=/usr/bin/python3 /opt/claude-runner/runner.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

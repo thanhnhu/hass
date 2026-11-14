@@ -1,17 +1,17 @@
 # Home Assistant — Điều khiển hồng ngoại local & trợ lý giọng nói
 
 Điều khiển điều hoà Samsung và quạt bằng hồng ngoại **local trong LAN**, cộng thêm trợ lý giọng
-nói tiếng Việt (micro ESP32-S3 → Home Assistant Assist → OpenClaw).
+nói tiếng Việt (micro ESP32-S3 → Home Assistant Assist → voice-router, kèm Claude Code bằng giọng nói).
 
-Hạ tầng hiện tại: Home Assistant trên TV Box `192.168.2.18`; Whisper, Piper, OpenClaw và
-voice-router trên Oracle (`100.92.183.123`); TV Box phát âm thanh Bluetooth và chạy music-stream.
+Hạ tầng hiện tại: Home Assistant trên TV Box `192.168.2.18`; Whisper, Piper, voice-router và
+claude-runner trên Oracle (`100.92.183.123`); TV Box phát âm thanh Bluetooth và chạy music-stream.
 Firmware ESPHome build trong WSL Debian (virtualenv `esphome_v2`).
 
 | Thư mục | Phần cứng | Hostname / IP | Vai trò hiện tại |
 |---|---|---|---|
 | `esp-12f/` | ESP-12F (ESP8266) | `esphome-hub-ir` / `192.168.2.15` | **Hub IR đang dùng**: phát/thu IR + cảm biến HDC1080 |
-| `esp32-s3-aiagent/` | ESP32-S3 + micro INMP441 | `esphome-esp32-s3` / `192.168.2.13` | **Đang chạy trên board**: wake word + micro cho Assist |
-| `esp32-s3/` | ESP32-S3 + module IR | `esphome-esp32-s3` / `192.168.2.13` | Firmware IR **thử nghiệm** trên board ESP32-S3 (luân phiên với aiagent) |
+| [`esp32-s3-aiagent/`](esp32-s3-aiagent/README.md) | ESP32-S3 + micro INMP441 | `esphome-esp32-s3` / `192.168.2.12` (DHCP) | **Đang chạy trên board**: wake word + micro cho Assist |
+| `esp32-s3/` | ESP32-S3 + module IR | `esphome-esp32-s3` / `192.168.2.12` (DHCP) | Firmware IR **thử nghiệm** trên board ESP32-S3 (luân phiên với aiagent) |
 | `tuya-ir/` | Tuya Smart IR S06 | theo `secrets.yaml` của HA | Phát IR qua LAN bằng `local_key` |
 
 > `esp32-s3` và `esp32-s3-aiagent` dùng chung một board và hostname — chỉ nạp một trong hai.
@@ -37,61 +37,17 @@ wsl -d Debian -e /home/admin/esphome_v2/bin/esphome logs    /mnt/d/Working/Proje
 
 ## 1. Trợ lý giọng nói (`esp32-s3-aiagent/`)
 
+**Tài liệu đầy đủ: [esp32-s3-aiagent/README.md](esp32-s3-aiagent/README.md)**
+
 ```
-INMP441 ──I2S──► ESP32-S3 ──ESPHome API──► HA Assist pipeline "Trợ lý tiếng Việt"
-                                             ├─ STT: Whisper  (Oracle `:10300`, base-int8, vi)
-                                             ├─ Agent: OpenClaw (qua Extended OpenAI Conversation)
-                                             └─ TTS: Piper    (Oracle `:10200`)
-```
-
-HA pipeline hiện vẫn chọn voice `vi_VN-vais1000-medium`, còn Piper trên Oracle đang chạy
-`vi_VN-25hours_single-low` (model tiếng Việt dựa trên Ryan, chất lượng thấp). Hai cấu hình này
-cần được đồng bộ nếu muốn chắc chắn dùng giọng nam.
-
-| File | Nội dung |
-|---|---|
-| `aiagent.yaml` | Micro I2S (WS=GPIO6, SCK=GPIO5, SD=GPIO4), Hey Jarvis, Assist và OTA |
-| `compose.yaml` | Tuỳ chọn chạy Whisper + Piper tại máy đích (host network, giới hạn RAM/CPU); không phải deployment hiện tại trên Oracle |
-| `compat/extended_openai_conversation/manifest.json` | Bản vá cho Extended OpenAI Conversation 2.0.2 chấp nhận `openai` 2.x của HA |
-
-- Bật nghe: `switch.esphome_esp32_s3_nghe_lenh` (mặc định tắt, tự tắt khi mất kết nối HA).
-- Board không có loa; TTS và câu xác nhận wake word phát qua `media_player.tvbox_bluetooth`.
-- `vad_threshold` đã bị ESPHome bỏ, không dùng lại.
-
-`compose.yaml` dùng `network_mode: host` và Wyoming bind `0.0.0.0:10200/10300`. Chỉ triển khai
-trên mạng tin cậy và giới hạn các cổng này bằng firewall; Wyoming không tự xác thực client.
-Compose dùng image tag `latest`; nên pin version/digest và cập nhật có chủ đích để tránh đổi
-phiên bản ngoài dự kiến khi pull/recreate container.
-
-Triển khai Compose tuỳ chọn trên TV Box (không cần chạy khi đang dùng các dịch vụ Oracle):
-
-```powershell
-Get-Content -Raw .\esp32-s3-aiagent\compose.yaml | ssh root@192.168.2.18 'docker compose -p aiagent -f - up -d'
+ESP32-S3 ──► HA Assist (STT: Gemini qua stt-proxy, Whisper dự phòng; TTS: Piper trên Oracle) ──► voice-router (Oracle :8787)
+                                                           ├─ "Jarvis ơi, ..." ──► Claude Code (chạy nền, báo qua Telegram; Telegram lỗi thì loa + app HA)
+Telegram @kevin_openclaw_telegram_bot ──────────────────► voice-router (cùng "bộ não", trả lời bằng tin nhắn)
+                                                           ├─ lệnh nhanh / giá vàng / nhạc
+                                                           └─ LLM + tools HA: Gemini → OpenRouter free → (Claude, đang tắt)
 ```
 
-Nếu chuyển Whisper/Piper về TV Box, cập nhật host của các integration Wyoming trong HA sang
-`192.168.2.18`; nếu không, pipeline vẫn dùng dịch vụ trên Oracle.
-
-OpenClaw bật `gateway.http.endpoints.chatCompletions.enabled`, primary `router/voice-router`,
-fallback `google/gemini-3.5-flash-lite`. Trong HA thêm **Extended OpenAI Conversation**:
-Base URL `http://100.92.183.123:18789/v1`,
-API key = OpenClaw gateway token, model `openclaw/default`; rồi chọn agent này trong pipeline.
-
-> Cập nhật Extended OpenAI Conversation qua HACS sẽ ghi đè manifest — chép lại file trong `compat/`
-> rồi restart HA.
-
-### Security
-
-- `secrets.yaml` bị ignore và hiện không có file secrets nào được Git track.
-- ESPHome Native API và OTA trong `aiagent.yaml` chưa cấu hình encryption/password. Chúng chỉ nên
-  dùng trên LAN tin cậy; thêm API encryption và OTA password từ `secrets.yaml` trước khi mở mạng.
-- Firmware IR thử nghiệm bật Web Server port 80 không có xác thực.
-- Voice-router port 8787 là HTTP không xác thực; `router-local` không được router kiểm tra. Oracle
-  hiện bind cả `172.17.0.1` (default Docker bridge) và `172.19.0.1` (OpenClaw bridge). Firewall
-  thêm ACCEPT cho OpenClaw bridge, nhưng INPUT policy mặc định là `ACCEPT`, nên đây chưa phải
-  allowlist. Cần bỏ listener `172.17.0.1` hoặc chặn nó bằng firewall; không publish port 8787 ra LAN/public.
-- Music-stream port 8788 bind all interfaces và không có xác thực; giới hạn bằng firewall cho
-  các client cần dùng. OpenClaw UI/API hiện chỉ bind vào địa chỉ Tailscale.
+OpenClaw và Ollama trên Oracle đã được disable (không xoá); cách rollback nằm trong README riêng.
 
 ---
 
@@ -102,6 +58,13 @@ API key = OpenClaw gateway token, model `openclaw/default`; rồi chọn agent n
   service `esphome.esphome_hub_ir_send_ir_code` (tham số `code`).
 - `esp-12f.init.yaml`: firmware tối giản để nạp lần đầu; `esp-12f.yaml`: firmware đầy đủ.
 - Web server tắt để tiết kiệm RAM ESP8266.
+- Package `tuya-ir/ha-package-tuya-ir.yaml` gửi mỗi mã qua **cả ba bộ phát song song** (script `ir_gui_ma`, các
+  automation gọi kiểu `script.turn_on` để không phải chờ): hub ESP-12F, Tuya S06, ESP32-S3. Cắm bộ nào cũng được.
+  - Tuya rút ra thì `tuya_ir.send_code` chỉ báo lỗi sau 20 đến 30 giây; chạy song song nên không làm trễ hub.
+  - Hub ESP-12F và ESP32-S3 chỉ được gọi khi thực thể `climate` của chúng đang online. Nếu không, action
+    ESPHome có thể "không tồn tại" (board tắt từ lúc HA khởi động, hoặc ESP32-S3 đang chạy firmware giọng nói),
+    và lỗi này `continue_on_error` không bắt được, làm dừng cả chuỗi.
+- "Bật" khi HA đã tưởng là bật (hoặc "Tắt" khi đã tưởng là tắt) vẫn gửi lại mã, để sửa trạng thái lệch.
 
 ---
 
@@ -133,7 +96,7 @@ esp32-s3/
   - Khi kích mức LOW, chân `VCC` của module nên cắm vào **3.3V** của ESP32 (thay vì 5V) để mức HIGH từ GPIO ngắt hoàn toàn transistor.
   - Nếu module dùng transistor NPN (`J3Y` / `S8050`), đổi lại `inverted: false` và cắm `VCC` vào 5V.
   - *Mẹo test nhanh:* Rút dây `DAT`, chạm vào `GND` (nếu đèn báo sáng $\rightarrow$ kích LOW) hoặc `VCC` (nếu đèn sáng $\rightarrow$ kích HIGH).
-- **Web Server**: firmware này bật `web_server: port: 80` — truy cập `http://192.168.2.13` khi board đang chạy firmware IR.
+- **Web Server**: firmware này bật `web_server: port: 80` — truy cập `http://192.168.2.12` khi board đang chạy firmware IR.
 
 ### Tích hợp Home Assistant (khi nạp firmware này)
 1. Expose thực thể climate "Điều Hoà Samsung" (Cool, Dry, Fan only, Auto, 18–30°C) và service

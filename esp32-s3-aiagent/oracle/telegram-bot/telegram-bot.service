@@ -1,0 +1,14 @@
+[Unit]
+Description=Telegram bot for the voice router (text chat + Claude Code)
+After=network-online.target voice-router.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/telegram-bot/bot.py
+EnvironmentFile=/etc/telegram-bot.env
+Restart=always
+RestartSec=5
+DynamicUser=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,239 @@
+"""Runs voice-requested tasks with Claude Code in the background, one at a time.
+
+The voice router posts tasks here ("Claude ơi, ..."). When Claude Code finishes, a short summary is
+announced on the ESP32 satellite and the full result is pushed to the phone through Home Assistant.
+Listens on localhost only and requires a shared bearer token.
+"""
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("RUNNER_PORT", "8790"))
+BIND = os.environ.get("RUNNER_BIND", "127.0.0.1")
+TOKEN = os.environ.get("RUNNER_TOKEN", "")
+CLAUDE_BIN = os.environ.get("CLAUDE_BIN", os.path.expanduser("~/.local/bin/claude"))
+WORKDIR = os.environ.get("CLAUDE_WORKDIR", os.path.expanduser("~/voice-claude"))
+MODEL = os.environ.get("CLAUDE_MODEL", "")
+TASK_TIMEOUT = int(os.environ.get("TASK_TIMEOUT", "1200"))
+RESUME_WINDOW = int(os.environ.get("RESUME_WINDOW", "1800"))
+HA_URL = os.environ.get("HA_URL", "").rstrip("/")
+HA_TOKEN = os.environ.get("HA_TOKEN", "")
+# The ESP32 has no speaker of its own; replies play on the TV box speaker like the firmware does.
+TTS_ENTITY = os.environ.get("TTS_ENTITY", "tts.piper")
+SPEAKER_ENTITY = os.environ.get("SPEAKER_ENTITY", "media_player.tvbox_bluetooth")
+NOTIFY_SERVICE = os.environ.get("NOTIFY_SERVICE", "mobile_app_sm_a556e")
+# Tasks sent from Telegram are answered in that chat instead of on the speaker.
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+# Voice tasks ("Jarvis ơi") report to this chat; Home Assistant is the fallback.
+TELEGRAM_NOTIFY_CHAT = int(os.environ.get("TELEGRAM_NOTIFY_CHAT", "0") or 0) or None
+
+VOICE_PROMPT = (
+    "Yêu cầu này được nói qua loa thông minh và chuyển thành chữ bằng nhận dạng giọng nói, có thể sai chính tả; "
+    "hãy đoán ý hợp lý nhất. Không có ai để hỏi lại trong lúc làm, hãy tự quyết định và làm cho xong. "
+    "Cuối câu trả lời, viết một dòng bắt đầu bằng 'TÓM TẮT:' gồm tối đa hai câu tiếng Việt, không markdown, "
+    "để đọc lên loa. Không bao giờ in token, mật khẩu hay nội dung file env ra kết quả."
+)
+# Speed bumps against catastrophic commands; the real guard rails are in CLAUDE.md.
+DISALLOWED_TOOLS = [
+    "Bash(rm -rf /:*)", "Bash(sudo rm -rf /:*)", "Bash(mkfs:*)", "Bash(sudo mkfs:*)", "Bash(dd:*)", "Bash(sudo dd:*)",
+    "Bash(reboot:*)", "Bash(sudo reboot:*)", "Bash(shutdown:*)", "Bash(sudo shutdown:*)", "Bash(sudo poweroff:*)",
+    "Bash(sudo systemctl stop claude-runner:*)", "Bash(sudo systemctl stop voice-router:*)",
+    "Bash(sudo iptables -F:*)", "Bash(sudo ufw:*)", "Bash(passwd:*)", "Bash(sudo passwd:*)",
+    "Read(/etc/voice-router.env)", "Read(/etc/claude-runner.env)",
+]
+# Only what Claude Code needs; the runner's own HA token is never passed to it.
+CHILD_ENV_KEYS = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TERM", "CLAUDE_CODE_OAUTH_TOKEN")
+
+_lock = threading.Lock()
+_state = {"running": None, "process": None, "session_id": None, "finished_at": 0, "last": None}
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def ha_call(domain, service, data):
+    if not (HA_URL and HA_TOKEN):
+        log("HA_URL/HA_TOKEN missing, cannot report")
+        return
+    request = urllib.request.Request(
+        f"{HA_URL}/api/services/{domain}/{service}", data=json.dumps(data).encode(), method="POST",
+        headers={"Authorization": f"Bearer {HA_TOKEN}", "Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(request, timeout=20).read()
+    except Exception as error:
+        log(f"HA {domain}.{service} failed: {type(error).__name__}: {error}")
+
+
+def spoken_summary(result):
+    match = re.search(r"TÓM TẮT:\s*(.+)", result or "", flags=re.IGNORECASE | re.DOTALL)
+    text = match.group(1) if match else (result or "")
+    text = re.sub(r"[*_#`>|]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:300] or "Claude Code đã xong nhưng không có kết quả."
+
+
+def telegram_send(chat_id, text):
+    """True when Telegram accepted every part of the message."""
+    if not (TELEGRAM_BOT_TOKEN and chat_id):
+        return False
+    for start in range(0, max(len(text), 1), 4000):
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", method="POST",
+            data=json.dumps({"chat_id": chat_id, "text": text[start:start + 4000]}).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            if not json.loads(urllib.request.urlopen(request, timeout=20).read()).get("ok"):
+                return False
+        except Exception as error:
+            log(f"telegram send failed: {type(error).__name__}")
+            return False
+    return True
+
+
+def report(task, ok, result, telegram_chat_id=None):
+    """Claude's result goes to Telegram first (the chat that asked, otherwise TELEGRAM_NOTIFY_CHAT).
+    Only when Telegram cannot be reached: short summary on the speaker plus a Home Assistant phone
+    notification."""
+    prefix = "✅ Claude Code xong" if ok else "❌ Claude Code gặp lỗi"
+    message = prefix + ": " + task[:80] + chr(10) * 2 + (result or spoken_summary(result))
+    if telegram_send(telegram_chat_id or TELEGRAM_NOTIFY_CHAT, message):
+        return
+    log("telegram unavailable, reporting through Home Assistant")
+    summary = spoken_summary(result) if ok else f"Claude Code gặp lỗi: {spoken_summary(result)}"
+    ha_call("tts", "speak", {"entity_id": TTS_ENTITY, "media_player_entity_id": SPEAKER_ENTITY,
+                             "message": f"Claude báo: {summary}", "cache": False})
+    ha_call("notify", NOTIFY_SERVICE, {"title": f"Claude Code: {task[:60]}", "message": (result or summary)[:3000]})
+
+
+def build_command(task, session_id):
+    command = [CLAUDE_BIN, "-p", task, "--output-format", "json", "--permission-mode", "bypassPermissions",
+               "--append-system-prompt", VOICE_PROMPT, "--disallowedTools", *DISALLOWED_TOOLS]
+    if MODEL:
+        command += ["--model", MODEL]
+    if session_id:
+        command += ["--resume", session_id]
+    return command
+
+
+def run_task(task, session_id, telegram_chat_id=None):
+    env = {key: os.environ[key] for key in CHILD_ENV_KEYS if key in os.environ}
+    started = time.time()
+    ok, result, new_session = False, "", session_id
+    try:
+        process = subprocess.Popen(build_command(task, session_id), cwd=WORKDIR, env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        with _lock:
+            _state["process"] = process
+        try:
+            stdout, stderr = process.communicate(timeout=TASK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate()
+            raise RuntimeError(f"quá {TASK_TIMEOUT // 60} phút nên đã dừng")
+        if process.returncode < 0:
+            raise RuntimeError("đã bị huỷ")
+        try:
+            data = json.loads(stdout)
+        except json.JSONDecodeError:
+            raise RuntimeError((stderr or stdout or "không đọc được kết quả").strip()[-300:])
+        result = data.get("result") or ""
+        ok = not data.get("is_error")
+        new_session = data.get("session_id") or session_id
+    except Exception as error:
+        result = str(error)
+    finally:
+        with _lock:
+            _state.update(running=None, process=None, finished_at=time.time(), session_id=new_session,
+                          last={"task": task, "ok": ok, "result": result, "summary": spoken_summary(result),
+                                "seconds": round(time.time() - started)})
+    log(f"done ok={ok} {time.time() - started:.0f}s | {task[:80]} -> {result[:200]!r}")
+    report(task, ok, result, telegram_chat_id)
+
+
+def start(task, new_session, telegram_chat_id=None):
+    with _lock:
+        if _state["running"]:
+            return {"status": "busy", "task": _state["running"]["task"]}
+        recent = time.time() - _state["finished_at"] < RESUME_WINDOW
+        session_id = None if new_session or not recent else _state["session_id"]
+        _state["running"] = {"task": task, "started": time.time()}
+    log(f"start resume={bool(session_id)} | {task[:120]}")
+    threading.Thread(target=run_task, args=(task, session_id, telegram_chat_id), daemon=True).start()
+    return {"status": "started", "resumed": bool(session_id)}
+
+
+def status():
+    with _lock:
+        running = _state["running"]
+        payload = {"last": _state["last"]}
+        if running:
+            payload["running"] = {"task": running["task"], "seconds": round(time.time() - running["started"])}
+        return payload
+
+
+def cancel():
+    with _lock:
+        process = _state["process"]
+    if process is None:
+        return {"status": "idle"}
+    process.terminate()
+    return {"status": "cancelled"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def send_json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authorized(self):
+        return bool(TOKEN) and self.headers.get("Authorization", "") == f"Bearer {TOKEN}"
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.send_json(200, {"ok": True})
+        if not self.authorized():
+            return self.send_json(401, {"error": "unauthorized"})
+        if self.path == "/status":
+            return self.send_json(200, status())
+        self.send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self.authorized():
+            return self.send_json(401, {"error": "unauthorized"})
+        if self.path == "/cancel":
+            return self.send_json(200, cancel())
+        if self.path != "/task":
+            return self.send_json(404, {"error": "not found"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            request = json.loads(self.rfile.read(length) if 0 < length <= 65536 else b"{}")
+        except (ValueError, json.JSONDecodeError):
+            return self.send_json(400, {"error": "invalid json"})
+        task = str(request.get("text", "")).strip() if isinstance(request, dict) else ""
+        if not task:
+            return self.send_json(400, {"error": "empty task"})
+        chat_id = request.get("telegram_chat_id")
+        self.send_json(200, start(task, bool(request.get("new")), chat_id if isinstance(chat_id, int) else None))
+
+
+if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit("RUNNER_TOKEN is required")
+    os.makedirs(WORKDIR, exist_ok=True)
+    log(f"claude runner on {BIND}:{PORT}, workdir {WORKDIR}")
+    ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()

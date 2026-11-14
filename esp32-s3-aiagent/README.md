@@ -1,0 +1,276 @@
+# Trợ lý giọng nói tiếng Việt (ESP32-S3 + Home Assistant + voice-router)
+
+Micro ESP32-S3 nghe wake word, Home Assistant chuyển giọng nói thành chữ, **voice-router** trên
+Oracle quyết định trả lời, điều khiển nhà hay giao việc cho **Claude Code**. OpenClaw và Ollama
+đã được thay bằng voice-router (chỉ disable, chưa xoá).
+
+```
+INMP441 ──I2S──► ESP32-S3 ("Hey Jarvis") ──ESPHome API──► HA Assist pipeline "Trợ lý tiếng Việt" (TV Box)
+                                                           ├─ STT: stt-proxy (Oracle :10301) → Gemini, Whisper :10300 dự phòng
+                                                           ├─ Agent: Extended OpenAI Conversation "Oracle Voice Router"
+                                                           │        └─► voice-router (Oracle 100.92.183.123:8787)
+                                                           └─ TTS: Piper (Oracle :10200) ──► media_player.tvbox_bluetooth
+
+voice-router
+  ├─ "Jarvis ơi, ..."         ──► claude-runner (127.0.0.1:8790) ──► Claude Code (chạy nền)
+  │                                   └─ xong: đọc tóm tắt qua loa TV Box + gửi toàn bộ kết quả về điện thoại
+  ├─ Lệnh nhanh (regex)       ──► HA REST: máy lọc, điều hoà, quạt, nhiệt độ phòng
+  ├─ Giá vàng / nhạc          ──► PNJ API / music-stream trên TV Box
+  └─ Còn lại                  ──► LLM + tools (call_service, get_state, play_music, gold_price, lottery_results)
+                                   Gemini 3.5 Flash-Lite → Gemini 3.1 Flash-Lite → OpenRouter free → (Claude, đang tắt)
+```
+
+## Thư mục
+
+| Đường dẫn | Nội dung | Triển khai tới |
+|---|---|---|
+| `aiagent.yaml` | Firmware ESPHome: micro I2S (WS=GPIO6, SCK=GPIO5, SD=GPIO4), Hey Jarvis, Assist, đèn trạng thái, OTA | Board `192.168.2.12` |
+| `oracle/voice-router/router.py` | Router OpenAI-compatible, chuỗi LLM fallback, tools HA | `/opt/voice-router/` |
+| `oracle/voice-router/voice-router.env.example` | Mẫu cấu hình (key, chuỗi model, giới hạn quyền) | `/etc/voice-router.env` (root, 600) |
+| `oracle/claude-runner/runner.py` | Chạy Claude Code cho lệnh "Jarvis ơi", báo kết quả qua HA hoặc Telegram | `/opt/claude-runner/` |
+| `oracle/telegram-bot/bot.py` | Bot Telegram: nhắn tin điều khiển nhà và giao việc cho Claude Code | `/opt/telegram-bot/` |
+| `oracle/stt-proxy/stt_proxy.py` | Server Wyoming STT: Gemini chép lời, Whisper chạy song song làm dự phòng | `/opt/stt-proxy/` |
+| `oracle/claude-runner/CLAUDE.md` | Bối cảnh và quy tắc cho Claude Code khi chạy bằng giọng nói | `/home/ubuntu/voice-claude/` |
+| `oracle/*.py`, `oracle/*.sh` | Script cũ của giai đoạn OpenClaw/Ollama (tham khảo, rollback) | — |
+| `ha/packages/voice_local_vi.yaml`, `ha/custom_sentences/vi/nha.yaml` | Intent local tiếng Việt của HA (điều hoà, quạt) | `/config/` của HA |
+| `tvbox/music-stream/` | API tìm và stream nhạc YouTube (Oracle bị YouTube chặn IP) | TV Box `:8788` |
+| `tvbox-speaker.*` | MPD làm cầu nối loa Bluetooth của TV Box | TV Box |
+| `compose.yaml` | Tuỳ chọn chạy Whisper + Piper ngay trên TV Box | Không dùng hiện tại |
+| `compat/extended_openai_conversation/manifest.json` | Bản vá cho Extended OpenAI Conversation 2.0.2 chấp nhận `openai` 2.x | `/config/custom_components/` |
+
+## Firmware
+
+```bash
+# Từ Git Bash phải đặt MSYS_NO_PATHCONV=1, nếu không đường dẫn /home/... bị đổi thành đường dẫn Windows.
+MSYS_NO_PATHCONV=1 wsl -d Debian -e /home/admin/esphome_v2/bin/esphome run /mnt/d/Working/Projects/hass/esp32-s3-aiagent/aiagent.yaml --device 192.168.2.12 --no-logs
+```
+
+IP do DHCP cấp và đã đổi từ `.13` sang `.12` (MAC `30:30:F9:5B:C4:88`); nên đặt DHCP reservation trên
+router. Nếu OTA báo `No route to host`, tìm IP mới bằng `arp -a | grep -i 30-30-f9-5b-c4-88`.
+
+WiFi của board yếu (log: `Probe Request Unsuccessful`, `No networks found`), nên OTA hay lỗi giữa chừng
+(`Unknown error from ESP`) hoặc treo ở cổng 3232. Khi board đang cắm USB (COM9), nạp qua dây chắc hơn:
+
+```bash
+# build như trên (esphome compile), rồi trên Windows (pip install esptool trong một venv):
+python -m esptool --chip esp32s3 --port COM9 --baud 921600 write-flash 0x0 .esphome/build/esphome-esp32-s3/build/firmware.factory.bin
+```
+
+### Hội thoại
+
+| Bước | Điều xảy ra |
+|---|---|
+| Nói "Hey Jarvis", bấm nút **BOOT** trên board, hoặc bật công tắc **Nghe lệnh** trong HA | Loa đáp "Dạ, em nghe." (nút/công tắc thì kêu "tít"); micro mở **ngay**, nên nói liền "Hey Jarvis, bật ..." cũng được |
+| Nói câu lệnh / câu hỏi | Đèn vàng trong lúc xử lý, xanh lá trong lúc loa trả lời |
+| Loa đọc xong | Tiếng "tít", đèn xanh dương: micro đã mở, **nói tiếp không cần "Hey Jarvis"** |
+| Chưa ai nói (hoặc micro chỉ nghe thấy chính "Dạ, em nghe") | Micro lặng lẽ mở lại, tối đa **30 giây** kể từ lúc mở; hết 30 giây thì kết thúc, đèn tắt, quay về chờ "Hey Jarvis" |
+| Tắt công tắc Nghe lệnh | Wake word bật lại ngay (không chờ HA đóng pipeline khoảng 5 giây) |
+
+- **Nút BOOT (GPIO0)**: bấm để bắt đầu nghe (kêu "tít"), bấm lần nữa để dừng. Không giữ nút lúc board
+  đang khởi động lại (GPIO0 là chân strapping, giữ lúc reset sẽ vào chế độ nạp firmware).
+- **Đèn trạng thái** (LED RGB trên board): xanh dương = đang nghe, vàng = đang nghĩ, xanh lá = đang
+  trả lời, đỏ = lỗi, tắt = chờ wake word. Firmware khai báo cả GPIO48 (DevKitC-1 v1.0) và GPIO38 (v1.1),
+  nhưng chip chỉ còn một kênh RMT nên đèn khai báo sau (GPIO38) báo `Channel creation failed`; nếu đèn
+  trên board không sáng thì board là v1.1, đổi thứ tự hai khai báo hoặc bỏ GPIO48.
+- **Tiếng "tít"**: file `assistant/beep.wav` trong thư viện MPD trên TV Box
+  (`/DATA/AppData/tvbox-speaker/music/assistant/beep.wav`, tạo bằng ffmpeg, sine 1320 Hz 0,14 s;
+  tạo xong chạy `mpc update`). Câu đáp wake word là `assistant/wake.wav` cùng thư mục, render sẵn bằng Piper
+  (`/api/tts_get_url`, voice `vi_VN-vais1000-medium`) rồi cắt khoảng lặng; đổi giọng thì render lại. Micro mở 0,55 giây sau tiếng tít để không thu lại chính tiếng tít.
+- **Biết khi nào loa đọc xong**: board không có loa, giọng nói phát qua `media_player.tvbox_bluetooth`.
+  HA chỉ hỏi MPD khoảng 10 giây một lần, nên trong lúc loa đọc, firmware gọi
+  `homeassistant.update_entity` mỗi 0,7 giây (script `poll_speaker`) và mở micro khoảng 0,7 giây sau
+  khi loa dừng.
+- **Không mở micro khi loa đang đọc**: lượt nào không có giọng nói thật thì kết thúc hội thoại. Trước đây
+  micro mở lại ngay, thu chính tiếng loa, Whisper chép thành câu bịa và câu trả lời mới cắt ngang câu cũ.
+- Đang bật Nghe lệnh mà vẫn nói "Hey Jarvis": router bỏ phần wake word ở đầu câu (cả biến thể Whisper
+  như "Hi Chá Vê"); nếu chỉ có wake word thì trả lời "Dạ, em nghe."
+- `vad_threshold` đã bị ESPHome bỏ, không dùng lại.
+- Pipeline HA chọn voice `vi_VN-vais1000-medium`, trong khi Piper trên Oracle từng chạy
+  `vi_VN-25hours_single-low`; cần đồng bộ hai bên nếu muốn chắc chắn giọng đọc.
+
+## voice-router
+
+### Cách định tuyến một câu nói
+
+0. **Câu Whisper bịa từ tạp âm** ("subscribe", "đăng ký kênh", "hẹn gặp lại trong video", chữ Trung/Nhật...)
+   → trả lời rỗng, loa im lặng, không cắt câu đang phát.
+1. **"Jarvis ơi, ..."** (cả các biến thể Whisper hay nghe sai như "Cờ-lốt ơi", "Clô ơi") → giao cho Claude Code.
+2. **Lệnh nhanh** cho thiết bị dùng nhiều, phản hồi tức thì và vẫn chạy khi hết quota LLM.
+   Câu có dạng hỏi ("đang bật hay tắt", "tắt chưa", "bao nhiêu", "mấy") hoặc phủ định ("đừng")
+   **không bao giờ** đi đường này, để câu hỏi không bị hiểu thành lệnh.
+3. **Giá vàng, tỉ giá đô la (Vietcombank), phát/dừng nhạc** → xử lý trực tiếp. "Giá đồ la", "tiền đô"
+   (Whisper nghe sai) cũng nhận; ngoại tệ khác thì Gemini gọi tool `exchange_rate`.
+4. **Còn lại** → LLM với danh sách thiết bị lấy trực tiếp từ HA và các tool. LLM hiểu nhiều cách nói
+   ("nóng quá", "cho mát chút") và tự gọi service.
+
+### Thiết bị LLM được thấy và điều khiển
+
+- Mặc định: mọi entity thuộc các domain điều khiển được (light, switch, fan, climate, cover, script,
+  input_*, select, number, media_player, ...) cùng sensor/weather để đọc. Bỏ qua entity bị ẩn,
+  disable, entity cấu hình/chẩn đoán và các entity khớp `HA_EXCLUDE`.
+- `HA_EXPOSED_ONLY=1` để chỉ dùng entity đã expose trong *Settings → Voice assistants → Expose*.
+- Alias tiếng Việt đặt trong HA (entity → Voice assistants → Aliases) được đưa vào prompt.
+- Không bao giờ điều khiển: lock, alarm, button (ví dụ nút reboot router), update, và entity đang `unavailable`.
+
+### Chuỗi LLM và hết quota
+
+Gemini thường trả lời trong khoảng 1 giây nhưng thỉnh thoảng mất 8 đến 15 giây. Model chưa trả lời sau
+`HEDGE_AFTER` (3 giây) thì router hỏi thêm model kế tiếp và dùng câu trả lời về trước. Chỉ đua bước hỏi model,
+công cụ (điều khiển thiết bị) chỉ chạy một lần; các vòng sau dùng model đã thắng.
+
+Thứ tự: `GEMINI_MODELS` (gọi thẳng Google, free tier) → `OPENROUTER_MODELS` (model `:free`) →
+`OPENROUTER_PAID_MODELS` (để trống = tắt). Model trả lỗi 429/quota bị bỏ qua `QUOTA_COOLDOWN` giây
+(mặc định 15 phút); lỗi 503 tạm thời được thử lại một lần. Nếu một thiết bị **đã được điều khiển**
+mà model lỗi giữa chừng, router không chuyển sang model khác, để tránh bật/tắt hai lần.
+
+Bật Claude (trả phí qua credit OpenRouter, không cần API key Anthropic):
+
+```bash
+sudo sed -i 's#^OPENROUTER_PAID_MODELS=.*#OPENROUTER_PAID_MODELS=anthropic/claude-haiku-5.5#' /etc/voice-router.env
+sudo systemctl restart voice-router
+```
+
+**Giới hạn tiền OpenRouter:** OpenRouter là trả trước, số dư $0 thì không bị trừ gì. Đặt *Credit limit*
+cho key ở *Settings → Keys* để key tự ngừng khi tiêu tới mức đó. Không bật *Auto Top-Up*
+(*Settings → Credits*); đây là tính năng duy nhất tự trừ tiền thẻ.
+
+### Thêm khả năng mới
+
+Thêm một tool: khai báo trong `TOOLS`, xử lý trong `run_tool`, viết test trong `test_router.py`.
+Có thể nhờ luôn bằng giọng nói: *"Jarvis ơi, thêm tool giá xăng vào router"*.
+
+### Vận hành
+
+```bash
+ssh oracle
+sudo journalctl -u voice-router -f              # mỗi câu: route, thời gian, tool đã gọi
+cd /opt/voice-router && sudo python3 -B -m unittest test_router
+sudo systemctl restart voice-router
+```
+
+Test trên máy Windows: `cd oracle/voice-router && PYTHONIOENCODING=utf-8 python -m unittest test_router`.
+
+### Nhạc YouTube
+
+- "Phát / mở / tìm (và phát) bài X (trên YouTube) (để phát)", "cho em nghe X" đi đường nhanh, không qua
+  LLM. "Phát bài gì nghe coi?" (không có tên bài) thì để LLM gợi ý.
+- `tvbox/music-stream` tìm trong tab **Bài hát** của YouTube Music trước (tìm YouTube thường hay ra chương
+  trình TV trùng tên), không đủ thì bù bằng YouTube kèm chữ "bài hát"; lấy **3 nguồn**, không kiểm tra
+  trước (tìm mất khoảng 7 giây). Router trả lời "đang tìm" ngay và phát `/stream/<id1>?alt=<id2>,<id3>`.
+- Khi phát, nguồn nào không ra tiếng trong 20 giây thì music-stream tự chuyển sang nguồn kế tiếp. Router
+  theo dõi loa tối đa 80 giây (`watch_music`, gọi `update_entity` mỗi 3 giây): cả 3 nguồn đều hỏng thì loa
+  nói "Xin lỗi, em không tìm được bài ...". Đổi bài hoặc "dừng nhạc" thì ngừng theo dõi lượt cũ.
+- Firmware chờ đúng file mình vừa phát (`tts_proxy` cho câu trả lời, `wake.wav` cho câu đáp wake word):
+  bắt đầu rồi kết thúc, hoặc bị thứ khác (bài nhạc) thay thế. Câu trả lời có "tìm bài" (router luôn dùng
+  cụm này cho lệnh nhạc) thì kết thúc hội thoại và bật lại wake word, không mở micro thu lời bài hát.
+- Mỗi lượt nghe có giới hạn 60 giây (`va_watchdog`). Đã gặp một lượt kẹt nhiều phút chờ HA nhận kết quả
+  Whisper; trong lúc kẹt wake word tắt và Nghe lệnh bị bỏ qua. "Hey Jarvis" cũng tự dừng lượt cũ nếu còn chạy.
+- Đang phát nhạc mà gọi "Hey Jarvis": câu "Dạ, em nghe." thay thế bài đang phát (nhạc dừng), rồi yêu cầu bài khác.
+  Nhạc to (nhất là bài có lời hát liên tục) át giọng, wake word khó nhận hơn. Ngưỡng nhận đã hạ từ 0,85 xuống
+  0,75 (giọng rõ đạt 0,88 đến 0,97); vẫn không ăn thì bấm nút BOOT, nói gần board hơn hoặc giảm âm lượng nhạc.
+- yt-dlp là file PyInstaller, mỗi lần chạy giải nén khoảng 40 MB vào `/tmp/_MEI*`. Bị kill thì thư mục này
+  bị bỏ lại; trước đây rác làm đầy `/tmp` riêng của service (370 MB), sau đó mọi lần tìm đều trả 404 và nhạc
+  phát 1 đến 2 giây rồi tắt. Giờ service dừng yt-dlp bằng SIGTERM và xoá `_MEI*` cũ hơn 30 phút.
+  Kiểm tra: `nsenter -t $(systemctl show -p MainPID --value music-stream) -m df -h /tmp`.
+
+## Nhận dạng giọng nói (stt-proxy)
+
+Pipeline "Trợ lý tiếng Việt" dùng `stt.gemini_stt_proxy` (integration Wyoming trỏ tới `100.92.183.123:10301`).
+HA chỉ cho một STT engine, không có dự phòng, nên `stt-proxy` nói giao thức Wyoming giống Whisper và tự lo việc đó:
+
+- Gửi âm thanh cho Gemini (`gemini-3.5-flash-lite`, khoảng 1 đến 3 giây) **và** Whisper local cùng lúc. Sau 2,5 giây
+  chưa xong thì hỏi thêm `gemini-3.1-flash-lite`. Gemini trả lời
+  trong 8 giây thì dùng Gemini; Gemini lỗi, chậm hoặc hết quota (429, bỏ qua Gemini 15 phút) thì dùng kết quả Whisper.
+- Lý do: Whisper `small` nghe tiếng Việt kém ("bật máy lọc không khí" thành "bựng mấy do không thể") và hay bịa câu
+  "Hãy subscribe..." từ tiếng ồn. Gemini chép đúng và trả chuỗi rỗng khi chỉ có tiếng ồn.
+- Đổi lại: âm thanh gửi lên Google, cần Internet, tốn thêm một request Gemini mỗi câu nói (chung quota free).
+- Quay về Whisper hẳn: trong HA, Settings → Voice assistants → Trợ lý tiếng Việt → Speech-to-text chọn `faster-whisper`.
+- Log: `sudo journalctl -u stt-proxy -f` (mỗi câu ghi Gemini hay Whisper, thời gian, nội dung).
+- Bot Telegram cũng dùng Gemini cho tin nhắn thoại (Whisper dự phòng); cần `ffmpeg` trên VPS cho đường Whisper.
+
+## Claude Code bằng giọng nói ("Jarvis ơi")
+
+| Câu nói | Kết quả |
+|---|---|
+| "Jarvis ơi, cài giúp mình htop" | Giao việc và trả lời ngay; khi xong, kết quả nhắn qua **Telegram** (Telegram lỗi thì loa đọc tóm tắt và app HA nhận thông báo) |
+| "Jarvis ơi, xong chưa" | Tiến độ việc đang chạy, hoặc kết quả việc gần nhất |
+| "Jarvis ơi, dừng lại" | Huỷ việc đang chạy |
+| "Jarvis ơi, việc mới: ..." | Bắt đầu phiên mới (không có "việc mới" thì nối tiếp ngữ cảnh trong 30 phút) |
+| "Jarvis ơi" rồi ngừng | Router hỏi lại; câu kế tiếp được giao cho Claude |
+
+Câu không bắt đầu bằng "Jarvis ơi" tự quay về router, không cần chuyển chế độ. "Jarvis ơi" nhận cả cách Whisper
+chép sai (Javis, Gia vít, Chá vê...); "Claude ơi" (Cloth, Cloud, Cờ-lốt...) vẫn dùng được. "Hey Jarvis" ở đầu câu
+là wake word, không phải lệnh cho Claude. Ngoài ra Gemini tự gọi tool `ask_claude` khi cần tra web mà không có
+tool riêng (ví dụ giá xăng), thay vì trả lời "không làm được".
+
+- Chạy dưới user `ubuntu` (sudo không mật khẩu), `bypassPermissions`, **không có bước duyệt**,
+  mỗi lần một việc, tối đa 20 phút. Dùng hạn mức của gói claude.ai đã đăng nhập.
+- Lớp chặn: một số lệnh phá hoại bị chặn (`--disallowedTools`), Claude không nhận token HA của
+  runner, và `CLAUDE.md` yêu cầu backup trước khi sửa, không tắt router/SSH, không reboot.
+  Đây chỉ là lớp cản cơ bản, không bảo vệ tuyệt đối.
+- Thông báo kết quả Claude: **Telegram trước** (chat đã giao việc, hoặc `TELEGRAM_NOTIFY_CHAT` cho việc giao bằng
+  giọng nói); chỉ khi Telegram không gửi được mới đọc tóm tắt qua loa và gửi thông báo app HA. Các thông báo
+  khác (ví dụ không tìm được bài nhạc) vẫn đọc qua loa.
+- Cấu hình: `/etc/claude-runner.env` (`HA_URL`, `HA_TOKEN`, `RUNNER_TOKEN` trùng với voice-router,
+  tuỳ chọn `CLAUDE_MODEL`, `TASK_TIMEOUT`, `NOTIFY_SERVICE`, `SPEAKER_ENTITY`).
+- Đăng nhập lần đầu hoặc khi hết hạn: `ssh oracle`, `sudo -iu ubuntu`, `claude`, gõ `/login`.
+- Log: `sudo journalctl -u claude-runner -f`.
+
+## Telegram
+
+Bot `@kevin_openclaw_telegram_bot` (dùng lại token của OpenClaw) chạy service `telegram-bot` trên Oracle
+(`/opt/telegram-bot/bot.py`, cấu hình `/etc/telegram-bot.env`). Tin nhắn đi qua cùng router với giọng nói
+(`source=telegram`): điều khiển nhà, hỏi đáp, giá vàng, xổ số, nhạc. Trả lời được dài hơn giọng nói, và không
+lọc câu kiểu "subscribe" (bộ lọc đó chỉ dành cho Whisper).
+
+| Lệnh | Tác dụng |
+|---|---|
+| tin nhắn thường | Như nói với loa |
+| tin nhắn thoại | Gemini chép thành chữ (Whisper làm dự phòng), bot gửi lại câu nghe được rồi xử lý như tin chữ |
+| `/claude <việc>` hoặc "Jarvis ơi, ..." | Giao cho Claude Code; kết quả nhắn lại trong chat (không đọc ra loa) |
+| `/status`, `/cancel` | Tiến độ / huỷ việc Claude đang làm |
+| `/new` | Quên ngữ cảnh hội thoại (mặc định nhớ 8 tin trong 30 phút) |
+
+**Quyền:** chỉ chat ID trong `TELEGRAM_ALLOWED_CHATS` được điều khiển. Chat lạ chỉ nhận lại chat ID của
+mình và được ghi log (`journalctl -u telegram-bot`). Cấu hình cũ của OpenClaw để `allowFrom: ["*"]` (ai cũng
+điều khiển được), không dùng lại. Khi bot khởi động, tin nhắn tồn đọng bị bỏ để không chạy lệnh cũ.
+
+```bash
+sudo sed -i 's/^TELEGRAM_ALLOWED_CHATS=.*/TELEGRAM_ALLOWED_CHATS=<chat_id>/' /etc/telegram-bot.env
+sudo systemctl restart telegram-bot
+```
+
+Chỉ một chương trình được nhận tin của bot tại một thời điểm: nếu bật lại OpenClaw thì phải tắt `telegram-bot`.
+
+## Rollback về OpenClaw / Ollama
+
+Bản cũ còn nguyên, chỉ bị disable. File backup có hậu tố `.bak-<thời gian>` cạnh file gốc
+(`/opt/voice-router/router.py`, `/etc/voice-router.env`, `/etc/systemd/system/voice-router.service`).
+
+```bash
+sudo docker update --restart=unless-stopped oracle-openclaw && sudo docker start oracle-openclaw
+sudo systemctl enable --now ollama           # rồi đặt LOCAL_ENABLED=1 nếu muốn làm fallback cuối
+sudo systemctl disable --now claude-runner   # tắt "Claude ơi"
+```
+
+Entry "OpenClaw" trong Extended OpenAI Conversation đã bị xoá khỏi HA; muốn dùng lại OpenClaw thì
+thêm entry mới với Base URL `http://100.92.183.123:18789/v1`, API key là gateway token của OpenClaw.
+
+## Extended OpenAI Conversation
+
+Chỉ còn entry **Oracle Voice Router** (Base URL `http://100.92.183.123:8787/v1`), được pipeline
+"Trợ lý tiếng Việt" sử dụng. Router bỏ qua tool/prompt mà integration gửi kèm và tự lo phần đó.
+
+Cập nhật qua HACS sẽ ghi đè `manifest.json`. Sau khi cập nhật, nếu integration không load được vì
+xung đột phiên bản `openai`, chép lại file trong `compat/` (sửa `version` cho khớp) rồi restart HA.
+
+## Security
+
+- `secrets.yaml` và các file env trên VPS không nằm trong Git; env trên VPS chỉ root đọc được.
+- voice-router (8787) chỉ nghe trên Tailscale và Docker bridge, chưa có xác thực; đặt
+  `ROUTER_TOKEN` và điền cùng giá trị vào API key của entry HA nếu cần khoá lại.
+- claude-runner chỉ nghe `127.0.0.1` và bắt buộc bearer token.
+- Whisper/Piper (10300/10200) và music-stream (8788) không xác thực; giới hạn bằng firewall.
+- ESPHome API/OTA trong `aiagent.yaml` chưa có encryption/password; chỉ dùng trong LAN tin cậy.
+- iptables trên Oracle vẫn còn rule ACCEPT cổng 11434 (Ollama). Rule này vô hại khi Ollama tắt,
+  nên xoá nếu bật lại Ollama.
