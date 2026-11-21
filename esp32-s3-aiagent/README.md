@@ -9,7 +9,7 @@ INMP441 ──I2S──► ESP32-S3 ("Hey Jarvis") ──ESPHome API──► HA
                                                            ├─ STT: stt-proxy (Oracle :10301) → Gemini, Whisper :10300 dự phòng
                                                            ├─ Agent: Extended OpenAI Conversation "Oracle Voice Router"
                                                            │        └─► voice-router (Oracle 100.92.183.123:8787)
-                                                           └─ TTS: Piper (Oracle :10200) ──► media_player.tvbox_bluetooth
+                                                           └─ TTS: Piper (Oracle :10200) ──► loa trên board (MAX98357A); nhạc ──► media_player.tvbox_bluetooth
 
 voice-router
   ├─ "Jarvis ơi, ..."         ──► claude-runner (127.0.0.1:8790) ──► Claude Code (chạy nền)
@@ -24,7 +24,8 @@ voice-router
 
 | Đường dẫn | Nội dung | Triển khai tới |
 |---|---|---|
-| `aiagent.yaml` | Firmware ESPHome: micro I2S (WS=GPIO6, SCK=GPIO5, SD=GPIO4), Hey Jarvis, Assist, đèn trạng thái, OTA | Board `192.168.2.12` |
+| `aiagent.yaml` | Firmware ESPHome: micro I2S (WS=GPIO6, SCK=GPIO5, SD=GPIO4), loa MAX98357A (BCLK=GPIO7, LRC=GPIO15, DIN=GPIO16), Hey Jarvis, Assist, đèn, nút BOOT, OTA | Board `192.168.2.12` |
+| `sounds/wake.wav`, `sounds/beep.wav` | "Dạ, em nghe." và tiếng tít (48 kHz mono), nhúng vào firmware | — |
 | `oracle/voice-router/router.py` | Router OpenAI-compatible, chuỗi LLM fallback, tools HA | `/opt/voice-router/` |
 | `oracle/voice-router/voice-router.env.example` | Mẫu cấu hình (key, chuỗi model, giới hạn quyền) | `/etc/voice-router.env` (root, 600) |
 | `oracle/claude-runner/runner.py` | Chạy Claude Code cho lệnh "Jarvis ơi", báo kết quả qua HA hoặc Telegram | `/opt/claude-runner/` |
@@ -72,14 +73,19 @@ python -m esptool --chip esp32s3 --port COM9 --baud 921600 write-flash 0x0 .esph
   trả lời, đỏ = lỗi, tắt = chờ wake word. Firmware khai báo cả GPIO48 (DevKitC-1 v1.0) và GPIO38 (v1.1),
   nhưng chip chỉ còn một kênh RMT nên đèn khai báo sau (GPIO38) báo `Channel creation failed`; nếu đèn
   trên board không sáng thì board là v1.1, đổi thứ tự hai khai báo hoặc bỏ GPIO48.
-- **Tiếng "tít"**: file `assistant/beep.wav` trong thư viện MPD trên TV Box
-  (`/DATA/AppData/tvbox-speaker/music/assistant/beep.wav`, tạo bằng ffmpeg, sine 1320 Hz 0,14 s;
-  tạo xong chạy `mpc update`). Câu đáp wake word là `assistant/wake.wav` cùng thư mục, render sẵn bằng Piper
-  (`/api/tts_get_url`, voice `vi_VN-vais1000-medium`) rồi cắt khoảng lặng; đổi giọng thì render lại. Micro mở 0,55 giây sau tiếng tít để không thu lại chính tiếng tít.
-- **Biết khi nào loa đọc xong**: board không có loa, giọng nói phát qua `media_player.tvbox_bluetooth`.
-  HA chỉ hỏi MPD khoảng 10 giây một lần, nên trong lúc loa đọc, firmware gọi
-  `homeassistant.update_entity` mỗi 0,7 giây (script `poll_speaker`) và mở micro khoảng 0,7 giây sau
-  khi loa dừng.
+- **Loa trên board**: module ESP32-S3 **N16R8** (16 MB flash, 8 MB PSRAM octal, bật trong firmware vì media player
+  cần) + mạch khuếch đại **MAX98357A** (bản QFN) + loa 3 W 4 đến 8 Ω, trên bus I2S riêng với micro:
+
+  | MAX98357A | ESP32-S3 | | MAX98357A | ESP32-S3 |
+  |---|---|---|---|---|
+  | VIN | 5V | | BCLK | GPIO7 |
+  | GND | GND | | LRC | GPIO15 |
+  | SD, GAIN | để trống (mono, 9 dB) | | DIN | GPIO16 |
+
+  Dây loa nối vào `+`/`−` của MAX98357A, không nối GND. GPIO35 đến 37 bị PSRAM octal chiếm, không dùng.
+- **Âm thanh**: câu trả lời phát qua media player của board (`media_player.esphome_esp32_s3_loa_esp32`, HA stream
+  FLAC 48 kHz); "Dạ, em nghe" và tiếng tít nhúng trong firmware (`sounds/`), phát tức thì. ESP biết chính xác lúc
+  phát xong nên mở micro đúng lúc. **Nhạc vẫn phát qua loa Bluetooth của TV Box.**
 - **Không mở micro khi loa đang đọc**: lượt nào không có giọng nói thật thì kết thúc hội thoại. Trước đây
   micro mở lại ngay, thu chính tiếng loa, Whisper chép thành câu bịa và câu trả lời mới cắt ngang câu cũ.
 - Đang bật Nghe lệnh mà vẫn nói "Hey Jarvis": router bỏ phần wake word ở đầu câu (cả biến thể Whisper
@@ -160,9 +166,11 @@ Test trên máy Windows: `cd oracle/voice-router && PYTHONIOENCODING=utf-8 pytho
 - Khi phát, nguồn nào không ra tiếng trong 20 giây thì music-stream tự chuyển sang nguồn kế tiếp. Router
   theo dõi loa tối đa 80 giây (`watch_music`, gọi `update_entity` mỗi 3 giây): cả 3 nguồn đều hỏng thì loa
   nói "Xin lỗi, em không tìm được bài ...". Đổi bài hoặc "dừng nhạc" thì ngừng theo dõi lượt cũ.
-- Firmware chờ đúng file mình vừa phát (`tts_proxy` cho câu trả lời, `wake.wav` cho câu đáp wake word):
-  bắt đầu rồi kết thúc, hoặc bị thứ khác (bài nhạc) thay thế. Câu trả lời có "tìm bài" (router luôn dùng
-  cụm này cho lệnh nhạc) thì kết thúc hội thoại và bật lại wake word, không mở micro thu lời bài hát.
+- Câu trả lời có "tìm bài" (router luôn dùng cụm này cho lệnh nhạc) thì kết thúc hội thoại và bật lại wake word,
+  không mở micro thu lời bài hát đang phát trên loa TV Box.
+- Thông báo từ bên ngoài phát trên loa board (kết quả Claude, thông báo HA), không phải câu trả lời của lượt hiện
+  tại hay tiếng "Dạ, em nghe"/tít: firmware kết thúc hội thoại và tắt wake word trong lúc đọc, đọc xong bật lại.
+  Trước đây micro ngay cạnh loa tưởng giọng đọc kết quả là lệnh mới.
 - Mỗi lượt nghe có giới hạn 60 giây (`va_watchdog`). Đã gặp một lượt kẹt nhiều phút chờ HA nhận kết quả
   Whisper; trong lúc kẹt wake word tắt và Nghe lệnh bị bỏ qua. "Hey Jarvis" cũng tự dừng lượt cũ nếu còn chạy.
 - Đang phát nhạc mà gọi "Hey Jarvis": câu "Dạ, em nghe." thay thế bài đang phát (nhạc dừng), rồi yêu cầu bài khác.
@@ -192,7 +200,7 @@ HA chỉ cho một STT engine, không có dự phòng, nên `stt-proxy` nói gia
 
 | Câu nói | Kết quả |
 |---|---|
-| "Jarvis ơi, cài giúp mình htop" | Giao việc và trả lời ngay; khi xong, kết quả nhắn qua **Telegram** (Telegram lỗi thì loa đọc tóm tắt và app HA nhận thông báo) |
+| "Jarvis ơi, cài giúp mình htop" | Giao việc và trả lời ngay; khi xong, **loa trên board đọc kết quả** (loa lỗi thì gửi Telegram, rồi app HA) |
 | "Jarvis ơi, xong chưa" | Tiến độ việc đang chạy, hoặc kết quả việc gần nhất |
 | "Jarvis ơi, dừng lại" | Huỷ việc đang chạy |
 | "Jarvis ơi, việc mới: ..." | Bắt đầu phiên mới (không có "việc mới" thì nối tiếp ngữ cảnh trong 30 phút) |
@@ -208,9 +216,12 @@ tool riêng (ví dụ giá xăng), thay vì trả lời "không làm được".
 - Lớp chặn: một số lệnh phá hoại bị chặn (`--disallowedTools`), Claude không nhận token HA của
   runner, và `CLAUDE.md` yêu cầu backup trước khi sửa, không tắt router/SSH, không reboot.
   Đây chỉ là lớp cản cơ bản, không bảo vệ tuyệt đối.
-- Thông báo kết quả Claude: **Telegram trước** (chat đã giao việc, hoặc `TELEGRAM_NOTIFY_CHAT` cho việc giao bằng
-  giọng nói); chỉ khi Telegram không gửi được mới đọc tóm tắt qua loa và gửi thông báo app HA. Các thông báo
-  khác (ví dụ không tìm được bài nhạc) vẫn đọc qua loa.
+- Thông báo kết quả Claude: hỏi bằng giọng nói thì **loa trên board đọc tóm tắt** (tối đa khoảng 4 câu, dòng
+  `TÓM TẮT:` của Claude); chỉ khi loa không phát được mới gửi Telegram (`TELEGRAM_NOTIFY_CHAT`), rồi app HA.
+  Hỏi từ Telegram thì chỉ trả lời trong chat đó.
+- Claude Code bị đăng xuất (`Not logged in`): runner báo `logged_in: false`, router không giao việc cho Claude nữa
+  ("Jarvis ơi" thì loa báo cần đăng nhập lại; Gemini thì tự trả lời). Đăng nhập lâu dài: `claude setup-token` rồi
+  đặt `CLAUDE_CODE_OAUTH_TOKEN=...` trong `/etc/claude-runner.env`.
 - Cấu hình: `/etc/claude-runner.env` (`HA_URL`, `HA_TOKEN`, `RUNNER_TOKEN` trùng với voice-router,
   tuỳ chọn `CLAUDE_MODEL`, `TASK_TIMEOUT`, `NOTIFY_SERVICE`, `SPEAKER_ENTITY`).
 - Đăng nhập lần đầu hoặc khi hết hạn: `ssh oracle`, `sudo -iu ubuntu`, `claude`, gõ `/login`.

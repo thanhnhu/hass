@@ -109,7 +109,7 @@ class ProxyTests(unittest.TestCase):
         with patch.object(stt_proxy, "gemini_transcribe", side_effect=TimeoutError) as gemini, \
                 patch.object(stt_proxy, "whisper_transcribe", side_effect=whisper):
             result = self.run_session(self.transcribe_session())
-        self.assertEqual(result[0][1]["text"], "")
+        self.assertEqual(result[0][1]["text"], stt_proxy.STT_ERROR_TEXT)
         gemini.assert_called_once()
 
 

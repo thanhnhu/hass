@@ -35,7 +35,7 @@ TELEGRAM_NOTIFY_CHAT = int(os.environ.get("TELEGRAM_NOTIFY_CHAT", "0") or 0) or 
 VOICE_PROMPT = (
     "Yêu cầu này được nói qua loa thông minh và chuyển thành chữ bằng nhận dạng giọng nói, có thể sai chính tả; "
     "hãy đoán ý hợp lý nhất. Không có ai để hỏi lại trong lúc làm, hãy tự quyết định và làm cho xong. "
-    "Cuối câu trả lời, viết một dòng bắt đầu bằng 'TÓM TẮT:' gồm tối đa hai câu tiếng Việt, không markdown, "
+    "Cuối câu trả lời, viết một dòng bắt đầu bằng 'TÓM TẮT:' gồm tối đa bốn câu ngắn tiếng Việt, đủ ý để nghe là hiểu, không markdown, "
     "để đọc lên loa. Không bao giờ in token, mật khẩu hay nội dung file env ra kết quả."
 )
 # Speed bumps against catastrophic commands; the real guard rails are in CLAUDE.md.
@@ -50,7 +50,10 @@ DISALLOWED_TOOLS = [
 CHILD_ENV_KEYS = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TERM", "CLAUDE_CODE_OAUTH_TOKEN")
 
 _lock = threading.Lock()
-_state = {"running": None, "process": None, "session_id": None, "finished_at": 0, "last": None}
+_state = {"running": None, "process": None, "session_id": None, "finished_at": 0, "last": None,
+          # False after Claude Code answered "Not logged in"; the router then stops delegating to it.
+          "logged_in": True}
+NOT_LOGGED_IN_RE = re.compile(r"not logged in|please run /login|invalid api key|oauth token has expired", re.IGNORECASE)
 
 
 def log(msg):
@@ -60,14 +63,16 @@ def log(msg):
 def ha_call(domain, service, data):
     if not (HA_URL and HA_TOKEN):
         log("HA_URL/HA_TOKEN missing, cannot report")
-        return
+        return False
     request = urllib.request.Request(
         f"{HA_URL}/api/services/{domain}/{service}", data=json.dumps(data).encode(), method="POST",
         headers={"Authorization": f"Bearer {HA_TOKEN}", "Content-Type": "application/json"})
     try:
         urllib.request.urlopen(request, timeout=20).read()
+        return True
     except Exception as error:
         log(f"HA {domain}.{service} failed: {type(error).__name__}: {error}")
+        return False
 
 
 def spoken_summary(result):
@@ -75,7 +80,7 @@ def spoken_summary(result):
     text = match.group(1) if match else (result or "")
     text = re.sub(r"[*_#`>|]+", "", text)
     text = re.sub(r"\s+", " ", text).strip()
-    return text[:300] or "Claude Code đã xong nhưng không có kết quả."
+    return text[:600] or "Claude Code đã xong nhưng không có kết quả."
 
 
 def telegram_send(chat_id, text):
@@ -97,18 +102,21 @@ def telegram_send(chat_id, text):
 
 
 def report(task, ok, result, telegram_chat_id=None):
-    """Claude's result goes to Telegram first (the chat that asked, otherwise TELEGRAM_NOTIFY_CHAT).
-    Only when Telegram cannot be reached: short summary on the speaker plus a Home Assistant phone
-    notification."""
+    """Asked by voice: read the summary aloud on the board speaker (Telegram, then a Home Assistant phone
+    notification, only if the speaker cannot be reached). Asked in Telegram: answer in that chat."""
     prefix = "✅ Claude Code xong" if ok else "❌ Claude Code gặp lỗi"
     message = prefix + ": " + task[:80] + chr(10) * 2 + (result or spoken_summary(result))
-    if telegram_send(telegram_chat_id or TELEGRAM_NOTIFY_CHAT, message):
+    if telegram_chat_id:
+        if not telegram_send(telegram_chat_id, message):
+            ha_call("notify", NOTIFY_SERVICE, {"title": f"Claude Code: {task[:60]}", "message": message[:3000]})
         return
-    log("telegram unavailable, reporting through Home Assistant")
     summary = spoken_summary(result) if ok else f"Claude Code gặp lỗi: {spoken_summary(result)}"
-    ha_call("tts", "speak", {"entity_id": TTS_ENTITY, "media_player_entity_id": SPEAKER_ENTITY,
-                             "message": f"Claude báo: {summary}", "cache": False})
-    ha_call("notify", NOTIFY_SERVICE, {"title": f"Claude Code: {task[:60]}", "message": (result or summary)[:3000]})
+    if ha_call("tts", "speak", {"entity_id": TTS_ENTITY, "media_player_entity_id": SPEAKER_ENTITY,
+                                "message": f"Claude báo: {summary}", "cache": False}):
+        return
+    log("speaker unavailable, sending the result to Telegram instead")
+    if not telegram_send(TELEGRAM_NOTIFY_CHAT, message):
+        ha_call("notify", NOTIFY_SERVICE, {"title": f"Claude Code: {task[:60]}", "message": message[:3000]})
 
 
 def build_command(task, session_id):
@@ -144,6 +152,11 @@ def run_task(task, session_id, telegram_chat_id=None):
             raise RuntimeError((stderr or stdout or "không đọc được kết quả").strip()[-300:])
         result = data.get("result") or ""
         ok = not data.get("is_error")
+        with _lock:
+            _state["logged_in"] = ok or not NOT_LOGGED_IN_RE.search(result)
+        if not _state["logged_in"]:
+            _state["auth_failed_at"] = time.time()
+            log("Claude Code is logged out: run `claude setup-token` (or /login) as ubuntu")
         new_session = data.get("session_id") or session_id
     except Exception as error:
         result = str(error)
@@ -168,10 +181,28 @@ def start(task, new_session, telegram_chat_id=None):
     return {"status": "started", "resumed": bool(session_id)}
 
 
+CREDENTIALS_FILE = os.path.expanduser("~/.claude/.credentials.json")
+
+
+def has_credentials():
+    return bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")) or os.path.exists(CREDENTIALS_FILE)
+
+
+def credentials_changed_since_failure():
+    try:
+        return os.path.getmtime(CREDENTIALS_FILE) > _state.get("auth_failed_at", 0)
+    except OSError:
+        return bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))
+
+
 def status():
     with _lock:
         running = _state["running"]
-        payload = {"last": _state["last"]}
+        if not has_credentials():
+            _state["logged_in"] = False
+        elif not _state["logged_in"] and credentials_changed_since_failure():
+            _state["logged_in"] = True  # someone logged in again; try Claude Code once more
+        payload = {"last": _state["last"], "logged_in": _state["logged_in"]}
         if running:
             payload["running"] = {"task": running["task"], "seconds": round(time.time() - running["started"])}
         return payload

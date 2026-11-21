@@ -33,6 +33,7 @@ class RouterTests(unittest.TestCase):
         patches = [
             patch.object(router, 'provider_chain', return_value=[GEMINI, FREE]),
             patch.object(router, 'home_devices', return_value=dict(DEVICES)),
+            patch.object(router, 'claude_available', return_value=True),
         ]
         for item in patches:
             item.start()
@@ -106,6 +107,40 @@ class RouterTests(unittest.TestCase):
                 service.assert_not_called()
         with patch.object(router, 'ha_call'):
             self.assertEqual(self.run_request('Cảm ơn, bật quạt xoay giúp mình'), 'Đã bật quạt xoay.')
+
+    def test_stt_failure_asks_to_repeat_instead_of_silence(self):
+        with patch.object(router, 'chat') as chat:
+            self.assertEqual(self.run_request('[stt-error]'), router.STT_ERROR_REPLY)
+            chat.assert_not_called()
+
+    def test_logged_out_claude_is_not_used_and_llm_answers_itself(self):
+        replies = [tool_call('ask_claude', {'task': 'ngày lễ sắp tới'}), {'content': 'Dạ, sắp tới là Giáng sinh 25/12 ạ.'}]
+        with patch.object(router, 'claude_available', return_value=False),                 patch.object(router, 'chat', side_effect=replies) as chat, patch.object(router, 'runner') as runner:
+            self.assertEqual(self.run_request('Sắp tới có ngày lễ gì'), 'Dạ, sắp tới là Giáng sinh 25/12 ạ.')
+        runner.assert_not_called()
+        self.assertIn('không dùng được', chat.call_args_list[1].args[1][-1]['content'])
+        with patch.object(router, 'claude_available', return_value=False), patch.object(router, 'runner') as runner:
+            self.assertEqual(self.run_request('Jarvis ơi, tra giá xăng'), router.CLAUDE_LOGGED_OUT_REPLY)
+
+    def test_upcoming_holidays_skip_past_days(self):
+        text = router.upcoming_holidays(router.datetime(2026, 11, 21).date())
+        self.assertTrue(text.startswith('Đêm Giáng sinh 24/12/2026 (còn 33 ngày)'))
+        self.assertNotIn('Nhà giáo', text)
+        self.assertIn('Tết Nguyên Đán (mùng 1) 6/2/2027', text)
+
+    def test_claude_reply_says_the_result_will_be_read_aloud(self):
+        replies = [tool_call('ask_claude', {'task': 'tra giá xăng'}), {'content': 'Dạ, anh chờ một chút nhé.'}]
+        with patch.object(router, 'chat', side_effect=replies), patch.object(router, 'runner', return_value={'status': 'started'}):
+            self.assertIn('đọc kết quả', self.run_request('Giá xăng hôm nay'))
+
+    def test_wake_word_echo_is_not_a_music_request(self):
+        for echo in ('Nghe ông Travis.', 'em nghe Jarvis', 'Dạ, nghe gia vít'):
+            with patch.object(router, 'music_answer') as music, patch.object(router, 'chat') as chat:
+                self.assertEqual(self.run_request(echo), '', echo)
+                music.assert_not_called()
+                chat.assert_not_called()
+        with patch.object(router, 'music_answer', return_value='queued') as music:
+            self.assertEqual(self.run_request('Cho em nghe bài Hẹn hò'), 'queued')
 
     def test_speakers_own_wake_reply_is_stripped(self):
         with patch.object(router, 'chat') as chat:
@@ -370,6 +405,21 @@ class RouterTests(unittest.TestCase):
             self.assertEqual(self.run_request('Mở đèn ngủ lên'), 'Dạ, đã bật đèn ngủ.')
         service.assert_called_once()
         self.assertEqual(calls, ['g-lite', 'free-a', 'free-a'])
+
+    def test_hedge_prefers_a_different_provider(self):
+        second_gemini = ('gemini', 'g-31', 'https://gemini', 'k1')
+        calls = []
+
+        def fake_chat(provider, messages, timeout):
+            calls.append(provider[1])
+            if provider[0] == 'gemini':
+                router.time.sleep(0.5)
+            return {'content': 'Dạ.'}
+
+        with patch.object(router, 'provider_chain', return_value=[GEMINI, second_gemini, FREE]), \
+                patch.object(router, 'HEDGE_AFTER', 0.05), patch.object(router, 'chat', side_effect=fake_chat):
+            self.assertEqual(self.run_request('Kể chuyện cười đi'), 'Dạ.')
+        self.assertEqual(calls[:2], ['g-lite', 'free-a'])
 
     def test_retry_after_header_sets_cooldown(self):
         with patch.object(router, 'http_json', side_effect=http_error(429, '120')):

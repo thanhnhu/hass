@@ -26,6 +26,10 @@ HEDGE_AFTER = float(os.environ.get("STT_HEDGE_AFTER", "2.5"))
 QUOTA_COOLDOWN = float(os.environ.get("STT_QUOTA_COOLDOWN", "900"))
 WHISPER_HOST = os.environ.get("WHISPER_HOST", "127.0.0.1")
 WHISPER_PORT = int(os.environ.get("WHISPER_PORT", "10300"))
+WHISPER_TIMEOUT = float(os.environ.get("WHISPER_TIMEOUT", "15"))
+# Sent instead of an empty transcript when every engine failed, so the router can say "nói lại giúp em"
+# instead of the assistant going silent (an empty transcript means "nobody spoke").
+STT_ERROR_TEXT = "[stt-error]"
 PROMPT = (
     "Chép lại chính xác lời nói tiếng Việt trong đoạn ghi âm từ loa thông minh trong nhà. "
     "Chỉ trả về đúng câu đã nói, không thêm giải thích. Nếu không có lời nói rõ ràng (chỉ có tiếng ồn, "
@@ -107,7 +111,7 @@ async def whisper_transcribe(pcm, audio_format, language):
         writer.write(encode_event("audio-stop"))
         await writer.drain()
         while True:
-            event = await asyncio.wait_for(read_event(reader), 60)
+            event = await asyncio.wait_for(read_event(reader), WHISPER_TIMEOUT)
             if event is None:
                 raise RuntimeError("whisper closed the connection")
             if event[0] == "transcript":
@@ -191,7 +195,7 @@ async def handle(reader, writer):
                     text = await transcribe(bytes(audio), audio_format, language)
                 except Exception as error:
                     log(f"transcription failed: {type(error).__name__}: {error}")
-                    text = ""
+                    text = STT_ERROR_TEXT
                 writer.write(encode_event("transcript", {"text": text, "language": language}))
                 audio.clear()
             await writer.drain()

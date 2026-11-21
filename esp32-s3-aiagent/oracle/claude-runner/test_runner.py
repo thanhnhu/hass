@@ -9,7 +9,7 @@ import runner  # noqa: E402
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):
-        runner._state.update(running=None, process=None, session_id=None, finished_at=0, last=None)
+        runner._state.update(running=None, process=None, session_id=None, finished_at=0, last=None, logged_in=True)
 
     def test_summary_line_is_used_for_speech(self):
         result = "Đã cài **htop** bằng apt.\n\nTÓM TẮT: Đã cài htop, gõ htop để dùng."
@@ -60,17 +60,21 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(chat_id, 42)
         self.assertIn("RAM trống 19 GiB.", text)
 
-    def test_claude_result_goes_to_telegram_first_and_ha_only_as_fallback(self):
-        with patch.object(runner, "TELEGRAM_NOTIFY_CHAT", 7), patch.object(runner, "ha_call") as ha_call, \
-                patch.object(runner, "telegram_send", return_value=True) as send:
-            runner.report("kiểm tra RAM", True, "Chi tiết...\nTÓM TẮT: Còn 19 GiB.")
-        ha_call.assert_not_called()
-        self.assertEqual(send.call_args.args[0], 7)
-        self.assertIn("Chi tiết...", send.call_args.args[1])
-        with patch.object(runner, "TELEGRAM_NOTIFY_CHAT", 7), patch.object(runner, "ha_call") as ha_call, \
-                patch.object(runner, "telegram_send", return_value=False):
+    def test_voice_task_is_read_aloud_and_telegram_only_as_fallback(self):
+        with patch.object(runner, "TELEGRAM_NOTIFY_CHAT", 7), patch.object(runner, "ha_call", return_value=True) as ha_call,                 patch.object(runner, "telegram_send", return_value=True) as send:
+            runner.report("kiểm tra RAM", True, "Chi tiết..." + chr(10) + "TÓM TẮT: Còn 19 GiB.")
+        self.assertEqual([call.args[:2] for call in ha_call.call_args_list], [("tts", "speak")])
+        self.assertEqual(ha_call.call_args.args[2]["message"], "Claude báo: Còn 19 GiB.")
+        send.assert_not_called()
+        with patch.object(runner, "TELEGRAM_NOTIFY_CHAT", 7), patch.object(runner, "ha_call", return_value=False),                 patch.object(runner, "telegram_send", return_value=True) as send:
             runner.report("kiểm tra RAM", True, "TÓM TẮT: Còn 19 GiB.")
-        self.assertEqual([call.args[:2] for call in ha_call.call_args_list], [("tts", "speak"), ("notify", runner.NOTIFY_SERVICE)])
+        self.assertEqual(send.call_args.args[0], 7)
+
+    def test_telegram_task_is_answered_only_in_telegram(self):
+        with patch.object(runner, "ha_call") as ha_call, patch.object(runner, "telegram_send", return_value=True) as send:
+            runner.report("kiểm tra RAM", True, "TÓM TẮT: Còn 19 GiB.", 42)
+        ha_call.assert_not_called()
+        self.assertEqual(send.call_args.args[0], 42)
 
     def test_failure_is_announced_as_error(self):
         process = MagicMock(returncode=0)
@@ -79,6 +83,7 @@ class RunnerTests(unittest.TestCase):
             runner.run_task("kiểm tra", None)
         self.assertIn("gặp lỗi", ha_call.call_args_list[0].args[2]["message"])
         self.assertIsNone(runner._state["running"])
+        self.assertFalse(runner.status()["logged_in"])
 
 
 if __name__ == "__main__":

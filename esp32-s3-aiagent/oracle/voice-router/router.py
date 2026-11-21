@@ -53,6 +53,8 @@ FAST_PATH = os.environ.get("FAST_PATH", "1") == "1"
 HA_URL = os.environ.get("HA_URL", "").rstrip("/")
 HA_TOKEN = os.environ.get("HA_TOKEN", "")
 HA_MEDIA_PLAYER = os.environ.get("HA_MEDIA_PLAYER", "media_player.tvbox_bluetooth")
+# Spoken notices ("không tìm được bài...") go to the speaker on the ESP32-S3; music stays on the TV box.
+HA_VOICE_PLAYER = os.environ.get("HA_VOICE_PLAYER", "media_player.bedroom_esphome_esp32_s3_loa_esp32")
 HA_EXPOSED_ONLY = os.environ.get("HA_EXPOSED_ONLY", "0") == "1"
 HA_EXCLUDE_RE = re.compile(os.environ.get(
     "HA_EXCLUDE",
@@ -91,6 +93,7 @@ CLAUDE_TRIGGER_RE = re.compile(os.environ.get(
     r"\s*(?:ơi|ời|oi|à)\b[\s,.:!?]*(?P<task>.*)$",
 ), re.IGNORECASE | re.DOTALL)
 SLASH_CLAUDE_RE = re.compile(r"^/claude(?:@\w+)?\s*(?P<task>.*)$", re.IGNORECASE | re.DOTALL)
+CLAUDE_LOGGED_OUT_REPLY = "Dạ, Claude Code trên máy chủ đang bị đăng xuất nên em chưa nhờ được, anh đăng nhập lại giúp em nhé."
 CLAUDE_ASK = "Dạ, em nghe. Bạn muốn nhờ Claude làm gì ạ?"
 CLAUDE_STATUS_RE = re.compile(r"^(xong chưa|đã xong chưa|tiến độ|làm (tới|đến) đâu|đang làm gì|kết quả\b)")
 CLAUDE_CANCEL_RE = re.compile(r"^(dừng lại|dừng việc|huỷ|hủy|thôi\s*(đừng làm|bỏ đi|không làm)?)\b")
@@ -109,6 +112,7 @@ SYSTEM_PROMPT = """Bạn là trợ lý giọng nói trong nhà, câu trả lời
 Luôn trả lời bằng tiếng Việt, tự nhiên, tối đa ba câu ngắn, không markdown, không danh sách, không ký hiệu.
 Xưng "em", lễ phép, mở đầu bằng "Dạ" khi phù hợp.
 Bây giờ là {now} (giờ Việt Nam).
+Ngày lễ sắp tới (đã tính sẵn từ hôm nay, dùng danh sách này khi được hỏi): {holidays}.
 
 Điều khiển nhà: dùng tool call_service với entity_id lấy từ danh sách thiết bị bên dưới.
 Hiểu ý người nói dù diễn đạt khác (ví dụ "nóng quá" là giảm nhiệt độ điều hoà hoặc bật quạt).
@@ -116,7 +120,7 @@ Nếu có script dành riêng cho thiết bị (ví dụ điều hoà điều kh
 Không dùng thiết bị đang unavailable. Đặt nhiệt độ điều hoà thì dùng input_number.set_value.
 Chỉ nói đã làm khi tool trả về ok. Nếu không có thiết bị phù hợp thì nói rõ là không tìm thấy.
 Trạng thái trong bảng là mới nhất, đọc trực tiếp từ bảng; chỉ gọi get_state khi cần thuộc tính chi tiết. Giá vàng, tỉ giá, xổ số, phát nhạc thì dùng tool tương ứng, không tự bịa số liệu.
-Câu hỏi kiến thức thông thường thì trả lời trực tiếp. Cần thông tin mới trên Internet (tin tức, giá cả, số liệu hôm nay)
+Câu hỏi kiến thức thông thường thì trả lời trực tiếp, kể cả lịch, ngày lễ và ngày kỷ niệm (dương lịch và âm lịch). Cần thông tin mới trên Internet (tin tức, giá cả, số liệu hôm nay)
 mà không có tool riêng, hoặc người dùng muốn tra cứu web, thì gọi ask_claude thay vì nói là không làm được.
 
 Thiết bị (entity_id | tên | khu vực | trạng thái):
@@ -205,6 +209,12 @@ WAKE_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 WAKE_ONLY_REPLY = "Dạ, em nghe."
+STT_ERROR_TEXT = "[stt-error]"  # must match stt-proxy
+STT_ERROR_REPLY = "Dạ, em chưa nghe rõ, bạn nói lại giúp em nhé."
+# The tail of "Hey Jarvis" mixed with the speaker's "Dạ, em nghe": "Nghe ông Travis", "em nghe Jarvis"...
+# It must not become "cho nghe <bài Travis>".
+WAKE_ECHO_RE = re.compile(r"^\s*(?:dạ[\s,]*)?(?:em\s+)?nghe\s+(?:ông\s+|anh\s+)?(?:jarvis|javis|travis|gia\s*vít|giá\s*vít|chá\s*vê)\b[\s.,!?]*$",
+                          re.IGNORECASE)
 SPEAKER_ECHO_RE = re.compile(r"^\s*(?:dạ|vâng|ạ)?[\s,.]*em\s+nghe(?:\s+đây)?\b[\s,.!?]*", re.IGNORECASE)
 # Phrases Whisper invents from silence, noise or the speaker's own echo (YouTube outro boilerplate).
 HALLUCINATION_RE = re.compile(
@@ -527,7 +537,7 @@ def stream_url(candidates):
 
 def speak_music_not_found(query):
     try:
-        ha_call("tts", "speak", {"entity_id": "tts.piper", "media_player_entity_id": HA_MEDIA_PLAYER,
+        ha_call("tts", "speak", {"entity_id": "tts.piper", "media_player_entity_id": HA_VOICE_PLAYER,
                                  "message": f"Xin lỗi, em không tìm được bài {query} trên YouTube.", "cache": False})
     except Exception as error:
         log(f"music failure notice failed: {type(error).__name__}")
@@ -788,6 +798,9 @@ def run_tool(name, args, devices, actions):
             return {"ok": True, "message": exchange_answer(str(args.get("currency", "USD")))}
         if name == "ask_claude":
             reply = claude_answer(str(args.get("task", "")), getattr(_request_context, "telegram_chat_id", None))
+            if reply == CLAUDE_LOGGED_OUT_REPLY:
+                return {"ok": False, "error": "Claude Code đang không dùng được. Tự trả lời bằng hiểu biết của bạn "
+                                              "và nói rõ là thông tin có thể chưa cập nhật."}
             actions.append("claude")
             return {"ok": True, "message": reply}
         return {"ok": False, "error": f"Không có tool {name}"}
@@ -796,9 +809,34 @@ def run_tool(name, args, devices, actions):
         return {"ok": False, "error": "Thực hiện thất bại, nguồn dữ liệu hoặc thiết bị đang lỗi"}
 
 
+# Fixed-date holidays and observances (day, month, name). Lunar holidays are listed per year below.
+SOLAR_HOLIDAYS = [
+    (1, 1, "Tết Dương lịch"), (14, 2, "Lễ Tình nhân"), (8, 3, "Quốc tế Phụ nữ"), (30, 4, "Ngày Giải phóng miền Nam"),
+    (1, 5, "Quốc tế Lao động"), (19, 5, "Ngày sinh Chủ tịch Hồ Chí Minh"), (1, 6, "Quốc tế Thiếu nhi"),
+    (2, 9, "Quốc khánh"), (20, 10, "Ngày Phụ nữ Việt Nam"), (20, 11, "Ngày Nhà giáo Việt Nam"),
+    (24, 12, "Đêm Giáng sinh"), (25, 12, "Giáng sinh"),
+]
+# Mùng 1 Tết Nguyên Đán (solar dates).
+LUNAR_NEW_YEAR = {2026: (17, 2), 2027: (6, 2), 2028: (26, 1), 2029: (13, 2), 2030: (3, 2)}
+
+
+def upcoming_holidays(today, count=5):
+    """The next few holidays strictly after today, e.g. "Giáng sinh 25/12 (còn 34 ngày)"."""
+    events = []
+    for year in (today.year, today.year + 1):
+        for day, month, name in SOLAR_HOLIDAYS:
+            events.append((datetime(year, month, day).date(), name))
+        if year in LUNAR_NEW_YEAR:
+            day, month = LUNAR_NEW_YEAR[year]
+            events.append((datetime(year, month, day).date(), "Tết Nguyên Đán (mùng 1)"))
+    upcoming = sorted(event for event in events if event[0] > today)[:count]
+    return "; ".join(f"{name} {when.day}/{when.month}/{when.year} (còn {(when - today).days} ngày)" for when, name in upcoming)
+
+
 def agent_loop(provider, history, devices, deadline, source="voice", backup=None):
     now = datetime.now(TIMEZONE).strftime("%H:%M %A %d/%m/%Y")
-    system = SYSTEM_PROMPT.format(now=now, devices=device_table(devices) or "(không đọc được danh sách thiết bị)")
+    system = SYSTEM_PROMPT.format(now=now, holidays=upcoming_holidays(datetime.now(TIMEZONE).date()),
+                                  devices=device_table(devices) or "(không đọc được danh sách thiết bị)")
     if source == "telegram":
         system = TELEGRAM_NOTE + system
     messages = [{"role": "system", "content": system}, *history]
@@ -891,9 +929,18 @@ def ask_cloud(history, source="voice"):
             continue
         if deadline - time.time() < 2:
             break
-        backup = next((item for item in chain[position + 1:] if not cooling(item)), None)
+        # Hedge with another provider when possible: when Google is slow, both Gemini models are slow
+        # together (seen: 3.5 and 3.1 flash-lite both taking ~8 s), so a second Gemini model does not help.
+        later = [item for item in chain[position + 1:] if not cooling(item)]
+        backup = next((item for item in later if item[0] != provider[0]), None) or (later[0] if later else None)
         try:
             reply, actions, provider = agent_loop(provider, history, devices, deadline, source, backup)
+            if "claude" in actions:
+                # Say where Claude's result will come from: read aloud for voice, in the chat for Telegram.
+                if source == "telegram" and "nhắn" not in reply.lower():
+                    reply = reply.rstrip(" .") + ". Kết quả em sẽ nhắn ở đây ạ."
+                elif source != "telegram" and "đọc" not in reply.lower():
+                    reply = reply.rstrip(" .") + ". Xong em sẽ đọc kết quả ạ."
             if "music" in actions and "tìm bài" not in reply.lower():
                 # The ESP32 firmware recognises a music request by "tìm bài" in the spoken answer and
                 # then stops listening, so the lyrics are not transcribed as a new request.
@@ -916,6 +963,14 @@ def runner(path, payload=None):
                      timeout=5, method="POST" if payload is not None else "GET")
 
 
+def claude_available():
+    """False while Claude Code on the VPS is logged out (the runner remembers its last auth failure)."""
+    try:
+        return runner("/status").get("logged_in", True)
+    except Exception:
+        return True  # let /task report the real problem
+
+
 def claude_answer(task, telegram_chat_id=None):
     task = task.strip()
     lowered = task.lower()
@@ -933,6 +988,8 @@ def claude_answer(task, telegram_chat_id=None):
     if CLAUDE_CANCEL_RE.match(lowered):
         stopped = runner("/cancel", {}).get("status") == "cancelled"
         return "Đã huỷ việc Claude Code đang làm." if stopped else "Claude Code đang không làm việc nào."
+    if not claude_available():
+        return CLAUDE_LOGGED_OUT_REPLY
     new_session = bool(CLAUDE_NEW_RE.match(lowered))
     if new_session:
         task = task[CLAUDE_NEW_RE.match(lowered).end():].strip() or task
@@ -944,7 +1001,7 @@ def claude_answer(task, telegram_chat_id=None):
         return f"Claude Code đang bận việc trước: {result.get('task', '')[:60]}. Bạn hỏi Claude ơi xong chưa để xem tiến độ nhé."
     if telegram_chat_id:
         return "Dạ, em đang nhờ Claude làm, xong em nhắn kết quả ở đây ạ."
-    return "Dạ, em đang nhờ Claude làm, xong em nhắn kết quả qua Telegram ạ."
+    return "Dạ, em đang nhờ Claude làm, xong em sẽ đọc kết quả ạ."
 
 
 def answer(messages, source="voice", telegram_chat_id=None):
@@ -952,6 +1009,13 @@ def answer(messages, source="voice", telegram_chat_id=None):
     history = history_from(messages)
     text = history[-1]["content"].strip() if history and history[-1]["role"] == "user" else ""
     text = OPENCLAW_TIMESTAMP_RE.sub("", text, count=1).strip()
+    if text == STT_ERROR_TEXT:
+        # stt-proxy: Gemini and Whisper both failed. Say so instead of staying silent.
+        log("speech-to-text failed upstream")
+        return STT_ERROR_REPLY
+    if WAKE_ECHO_RE.match(text):
+        log(f"wake word echo ignored | {text}")
+        return ""
     # The mic opens while the speaker still says "Dạ, em nghe", so transcripts can start with it.
     echo = SPEAKER_ECHO_RE.match(text)
     if echo:

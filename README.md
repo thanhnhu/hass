@@ -41,7 +41,7 @@ wsl -d Debian -e /home/admin/esphome_v2/bin/esphome logs    /mnt/d/Working/Proje
 
 ```
 ESP32-S3 ──► HA Assist (STT: Gemini qua stt-proxy, Whisper dự phòng; TTS: Piper trên Oracle) ──► voice-router (Oracle :8787)
-                                                           ├─ "Jarvis ơi, ..." ──► Claude Code (chạy nền, báo qua Telegram; Telegram lỗi thì loa + app HA)
+                                                           ├─ "Jarvis ơi, ..." ──► Claude Code (chạy nền, đọc kết quả ra loa; hỏi từ Telegram thì trả lời trong Telegram)
 Telegram @kevin_openclaw_telegram_bot ──────────────────► voice-router (cùng "bộ não", trả lời bằng tin nhắn)
                                                            ├─ lệnh nhanh / giá vàng / nhạc
                                                            └─ LLM + tools HA: Gemini → OpenRouter free → (Claude, đang tắt)
