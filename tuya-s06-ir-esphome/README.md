@@ -40,3 +40,11 @@ Từ lần sau cập nhật OTA từ oracle: `~/esphome-venv/bin/esphome run tuy
 - Thêm thiết bị ESPHome `esphome-s06-ir`.
 - Thêm điều hoà / quạt bằng AR Smart IR, controller `Infrared`, entity `infrared.esphome_s06_ir_ir_transmitter`.
 - Script `ir_gui_ma` trong `tuya-s06-ir/ha-package-tuya-ir.yaml` còn gọi `tuya_ir.send_code` cho quạt: đổi sang entity AR Smart IR mới rồi mới gỡ `tuya_ir`.
+
+## Mã remote quạt Asia
+
+Các mã IR học từ remote quạt Asia (2026-12-17) nằm trong [asia-fan-codes.json](asia-fan-codes.json): 4 mã
+(Pronto + raw µs). Tên nút chỉ là suy ra từ thứ tự bấm (đầu = bật, cuối = tắt), chưa phát thử vào quạt.
+Remote có 6 nút: bắt được nút 1, 2, 3 và 6 (mã 1 đến 4); **nút 4 và 5 không phát ra tín hiệu nào mắt thu thấy** (đã thử 2 lượt trên cả S06 và hub). Cần kiểm tra bằng camera điện thoại xem hai nút này có phát IR không. Cách dùng sau này: tạo codeset
+AR Smart IR (`ar_smart_ir_import/fan/`, `commandsEncoding: Pronto`, controller `Infrared`) hoặc thêm `button`
+phát raw vào firmware S06.
