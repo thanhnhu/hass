@@ -4,9 +4,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
-path = Path('/DATA/AppData/big-bear-home-assistant/config/.storage/core.config_entries')
+path = Path('/opt/homeassistant/config/.storage/core.config_entries')
 source = Path('/DATA/AppData/big-bear-openclaw/config/openclaw.json')
-subprocess.run(['docker', 'stop', '--timeout', '30', 'big-bear-home-assistant'], check=True)
+subprocess.run(['docker', 'stop', '--timeout', '30', 'homeassistant'], check=True)
 try:
     data = json.loads(path.read_text())
     matches = [entry for entry in data['data']['entries']
@@ -23,5 +23,5 @@ try:
     os.replace(temporary, path)
     print('Updated only the existing OpenClaw endpoint; credentials not displayed.')
 finally:
-    subprocess.run(['docker', 'start', 'big-bear-home-assistant'], check=True)
+    subprocess.run(['docker', 'start', 'homeassistant'], check=True)
 subprocess.run(['docker', 'update', '--restart=no', 'big-bear-openclaw'], check=True)

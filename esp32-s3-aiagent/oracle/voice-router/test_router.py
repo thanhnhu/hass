@@ -106,7 +106,7 @@ class RouterTests(unittest.TestCase):
                 chat.assert_not_called()
                 service.assert_not_called()
         with patch.object(router, 'ha_call'):
-            self.assertEqual(self.run_request('Cảm ơn, bật quạt xoay giúp mình'), 'Đã bật quạt xoay.')
+            self.assertEqual(self.run_request('Cảm ơn, tắt điều hoà giúp mình'), 'Đã tắt điều hoà.')
 
     def test_stt_failure_asks_to_repeat_instead_of_silence(self):
         with patch.object(router, 'chat') as chat:

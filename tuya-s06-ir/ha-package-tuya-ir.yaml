@@ -1,13 +1,11 @@
-# Local IR control through the tuya_ir custom integration.
+# Air conditioner and fan remote.
 #
-# Everything lives under /config -- the integration itself, the learned codes
-# (tuya_ir_codes.json) and the credentials in secrets.yaml -- so a Home Assistant
-# backup captures the whole setup and a restore brings it straight back.
+#   * AC  -> climate.smartir_climate_1408 (AR Smart IR, transmits through the ESP-12F hub).
+#   * Fan -> tuya_ir custom integration (Tuya S06), learned codes in tuya_ir_codes.json.
 #
-# IR is one-way: the AC never reports back. The helpers below are Home Assistant's
-# idea of the device state. Every button writes to a helper, and an automation turns
-# the helper change into an IR frame -- so the UI always shows what was last sent,
-# and no path can send a code twice.
+# The dashboard and the voice commands only talk to the helpers and scripts below.
+# For the AC the helpers are kept in sync with the climate entity in both directions:
+# helper change -> climate service call, climate change -> helpers.
 
 tuya_ir:
   device_id: !secret tuya_ir_device_id
@@ -37,7 +35,7 @@ input_select:
 input_number:
   dieuhoa_temp:
     name: Điều hoà - Nhiệt độ
-    min: 18
+    min: 16
     max: 30
     step: 1
     unit_of_measurement: "°C"
@@ -53,9 +51,11 @@ input_number:
     mode: box
 
 automation:
+  # Each AC automation compares the helper with the climate entity first, so a helper
+  # change that came *from* the climate entity (see the last one) sends nothing.
   - id: tuya_ir_dieuhoa_power
     alias: Điều hoà - Gửi mã bật/tắt
-    mode: restart
+    mode: queued
     triggers:
       - trigger: state
         entity_id: input_boolean.dieuhoa_power
@@ -64,24 +64,27 @@ automation:
         value_template: >
           {{ trigger.from_state is not none
              and trigger.from_state.state in ['on', 'off']
-             and trigger.to_state.state in ['on', 'off'] }}
+             and trigger.to_state.state in ['on', 'off']
+             and has_value('climate.smartir_climate_1408')
+             and is_state('input_boolean.dieuhoa_power', 'on')
+                 == is_state('climate.smartir_climate_1408', 'off') }}
     actions:
-      # Temperature frames already carry the power-on bit, so reusing one turns the
-      # unit on *and* applies the right temperature. The standalone dieuhoa_bat frame
-      # is stale as soon as the AC's state moves on, so it is deliberately not used.
-      # Fire-and-forget: Hub ESP-12F + Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
-      - action: script.turn_on
-        target:
-          entity_id: script.ir_gui_ma
-        data:
-          variables:
-            code: >
-              {{ 'dieuhoa_' ~ (states('input_number.dieuhoa_temp') | int) ~ 'c'
-                 if is_state('input_boolean.dieuhoa_power', 'on') else 'dieuhoa_tat' }}
+      - if:
+          - condition: state
+            entity_id: input_boolean.dieuhoa_power
+            state: "on"
+        then:
+          - action: script.dieuhoa_dong_bo
+        else:
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: climate.smartir_climate_1408
+            data:
+              hvac_mode: "off"
 
   - id: tuya_ir_dieuhoa_temp
     alias: Điều hoà - Gửi mã khi đổi nhiệt độ
-    mode: restart
+    mode: queued
     triggers:
       - trigger: state
         entity_id: input_number.dieuhoa_temp
@@ -90,51 +93,96 @@ automation:
         value_template: >
           {{ trigger.from_state is not none
              and trigger.from_state.state not in ['unknown', 'unavailable']
-             and trigger.to_state.state not in ['unknown', 'unavailable'] }}
+             and trigger.to_state.state not in ['unknown', 'unavailable']
+             and has_value('climate.smartir_climate_1408')
+             and (states('input_number.dieuhoa_temp') | int)
+                 != (state_attr('climate.smartir_climate_1408', 'temperature') | int(0)) }}
     actions:
-      # A temperature frame also switches the unit on. If it was off, flip the helper
-      # instead of transmitting here -- the power automation then sends the one frame,
-      # so the AC never receives the same code twice.
-      - choose:
-          - conditions:
-              - condition: state
-                entity_id: input_boolean.dieuhoa_power
-                state: "off"
-            sequence:
-              - action: input_boolean.turn_on
-                target:
-                  entity_id: input_boolean.dieuhoa_power
-        default:
-          # Fire-and-forget: Hub ESP-12F + Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
-          - action: script.turn_on
-            target:
-              entity_id: script.ir_gui_ma
+      # While the unit is off set_temperature only stores the value; changing the
+      # temperature from the remote UI is meant to switch the AC on.
+      - if:
+          - condition: state
+            entity_id: climate.smartir_climate_1408
+            state: "off"
+        then:
+          - action: script.dieuhoa_dong_bo
             data:
-              variables:
-                code: "dieuhoa_{{ states('input_number.dieuhoa_temp') | int }}c"
+              bat: true
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.dieuhoa_power
+        else:
+          - action: climate.set_temperature
+            target:
+              entity_id: climate.smartir_climate_1408
+            data:
+              temperature: "{{ states('input_number.dieuhoa_temp') | int }}"
 
   - id: tuya_ir_dieuhoa_mode
     alias: Điều hoà - Gửi mã khi đổi chế độ
-    mode: restart
+    mode: queued
     triggers:
       - trigger: state
         entity_id: input_select.dieuhoa_mode
     conditions:
       - condition: template
         value_template: >
+          {% set m = {'Lạnh': 'cool', 'Khô': 'dry', 'Quạt': 'fan_only', 'Auto': 'heat_cool'} %}
           {{ trigger.from_state is not none
              and trigger.from_state.state not in ['unknown', 'unavailable']
-             and trigger.to_state.state not in ['unknown', 'unavailable'] }}
+             and trigger.to_state.state not in ['unknown', 'unavailable']
+             and has_value('climate.smartir_climate_1408')
+             and m[states('input_select.dieuhoa_mode')] != states('climate.smartir_climate_1408') }}
     actions:
-      # Fire-and-forget: Hub ESP-12F + Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
-      - action: script.turn_on
-        target:
-          entity_id: script.ir_gui_ma
+      - action: script.dieuhoa_dong_bo
         data:
-          variables:
-            code: >
-              {% set m = {'Lạnh': 'lanh', 'Khô': 'kho', 'Quạt': 'quat', 'Auto': 'auto'} %}
-              dieuhoa_mode_{{ m[states('input_select.dieuhoa_mode')] }}
+          bat: true
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.dieuhoa_power
+
+  # Climate -> helpers, for changes made on the climate card. Waits for the entity to
+  # settle so an intermediate state does not overwrite a newer helper value.
+  - id: dieuhoa_climate_sync_helpers
+    alias: Điều hoà - Đồng bộ climate về helper
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: climate.smartir_climate_1408
+        not_from: ["unknown", "unavailable"]
+        not_to: ["unknown", "unavailable"]
+    actions:
+      - delay:
+          seconds: 2
+      - if:
+          - condition: state
+            entity_id: climate.smartir_climate_1408
+            state: "off"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.dieuhoa_power
+        else:
+          - variables:
+              modes: {cool: Lạnh, dry: Khô, fan_only: Quạt, heat_cool: Auto}
+              hvac: "{{ states('climate.smartir_climate_1408') }}"
+          - action: input_number.set_value
+            target:
+              entity_id: input_number.dieuhoa_temp
+            data:
+              value: "{{ state_attr('climate.smartir_climate_1408', 'temperature') | int }}"
+          - if:
+              - condition: template
+                value_template: "{{ hvac in modes }}"
+            then:
+              - action: input_select.select_option
+                target:
+                  entity_id: input_select.dieuhoa_mode
+                data:
+                  option: "{{ modes[hvac] }}"
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.dieuhoa_power
 
   - id: tuya_ir_quat_xoay
     alias: Quạt - Gửi mã xoay
@@ -149,7 +197,7 @@ automation:
              and trigger.from_state.state in ['on', 'off']
              and trigger.to_state.state in ['on', 'off'] }}
     actions:
-      # Fire-and-forget: Hub ESP-12F + Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
+      # Fire-and-forget: Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
       - action: script.turn_on
         target:
           entity_id: script.ir_gui_ma
@@ -173,7 +221,7 @@ automation:
              and trigger.from_state.state not in ['unknown', 'unavailable']
              and trigger.to_state.state not in ['unknown', 'unavailable'] }}
     actions:
-      # Fire-and-forget: Hub ESP-12F + Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
+      # Fire-and-forget: Tuya S06 + ESP32-S3 in parallel, offline blasters skipped.
       - action: script.turn_on
         target:
           entity_id: script.ir_gui_ma
@@ -211,12 +259,11 @@ script:
             entity_id: input_boolean.dieuhoa_power
             state: "off"
         then:
-          - action: script.turn_on
+          - action: climate.set_hvac_mode
             target:
-              entity_id: script.ir_gui_ma
+              entity_id: climate.smartir_climate_1408
             data:
-              variables:
-                code: dieuhoa_tat
+              hvac_mode: "off"
         else:
           - action: input_boolean.turn_off
             target:
@@ -254,25 +301,51 @@ script:
         target:
           entity_id: input_number.quat_tocdo
 
-  # Re-sends the current temperature. Use it when someone changed the AC with the
-  # physical remote and Home Assistant's idea of the state drifted.
+  # Sends the full state held in the helpers (mode + temperature) to the AC, or "off".
+  # `bat: true` sends the on-state even if the power helper still says off.
   dieuhoa_dong_bo:
     alias: Điều hoà - Đồng bộ lại
     icon: mdi:sync
+    mode: queued
     sequence:
-      - action: script.turn_on
-        target:
-          entity_id: script.ir_gui_ma
-        data:
-          variables:
-            code: >
-              {{ 'dieuhoa_' ~ (states('input_number.dieuhoa_temp') | int) ~ 'c'
-                 if is_state('input_boolean.dieuhoa_power', 'on') else 'dieuhoa_tat' }}
+      - if:
+          - condition: template
+            value_template: >
+              {{ (bat | default(false)) or is_state('input_boolean.dieuhoa_power', 'on') }}
+        then:
+          - variables:
+              hvac: >
+                {{ {'Lạnh': 'cool', 'Khô': 'dry', 'Quạt': 'fan_only', 'Auto': 'heat_cool'}[states('input_select.dieuhoa_mode')] }}
+              temp: "{{ states('input_number.dieuhoa_temp') | int }}"
+          # set_temperature transmits by itself when the unit is already on, and only
+          # stores the value when it is off -- then set_hvac_mode sends the one frame.
+          - if:
+              - condition: template
+                value_template: >
+                  {{ temp | int != state_attr('climate.smartir_climate_1408', 'temperature') | int(0)
+                     or is_state('climate.smartir_climate_1408', 'off') }}
+            then:
+              - action: climate.set_temperature
+                target:
+                  entity_id: climate.smartir_climate_1408
+                data:
+                  temperature: "{{ temp }}"
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: climate.smartir_climate_1408
+            data:
+              hvac_mode: "{{ hvac }}"
+        else:
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: climate.smartir_climate_1408
+            data:
+              hvac_mode: "off"
 
   # Sends one IR code through every blaster that is online, in parallel: a Tuya S06 that is unplugged
   # only times out after ~20-30 s and must not delay the others. ESPHome blasters are checked first
   # because their action is missing ("action not found", which continue_on_error cannot catch) when
-  # the board is offline since HA started or, for the ESP32-S3, runs the voice-assistant firmware.
+  # the board is offline since HA started or runs the voice-assistant firmware.
   ir_gui_ma:
     alias: IR - Gửi mã qua mọi bộ phát
     icon: mdi:remote
@@ -286,14 +359,6 @@ script:
           text:
     sequence:
       - parallel:
-          - sequence:
-              - condition: template
-                value_template: >
-                  {{ states('climate.esphome_hub_ir_dieu_hoa_samsung') not in ['unavailable', 'unknown'] }}
-              - action: esphome.esphome_hub_ir_send_ir_code
-                continue_on_error: true
-                data:
-                  code: "{{ code }}"
           - sequence:
               - action: tuya_ir.send_code
                 continue_on_error: true

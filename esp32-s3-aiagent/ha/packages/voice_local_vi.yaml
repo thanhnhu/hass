@@ -54,38 +54,6 @@ intent_script:
     speech:
       text: "Đã chuyển điều hoà sang chế độ {{ che_do }}."
 
-  QuatTangTocDo:
-    action:
-      - action: input_number.increment
-        target:
-          entity_id: input_number.quat_tocdo
-    speech:
-      text: "Đã tăng tốc độ quạt."
-
-  QuatGiamTocDo:
-    action:
-      - action: input_number.decrement
-        target:
-          entity_id: input_number.quat_tocdo
-    speech:
-      text: "Đã giảm tốc độ quạt."
-
-  QuatXoayBat:
-    action:
-      - action: input_boolean.turn_on
-        target:
-          entity_id: input_boolean.quat_xoay
-    speech:
-      text: "Đã bật quạt xoay."
-
-  QuatXoayTat:
-    action:
-      - action: input_boolean.turn_off
-        target:
-          entity_id: input_boolean.quat_xoay
-    speech:
-      text: "Đã tắt quạt xoay."
-
   MayLocBat:
     action:
       - action: switch.turn_on

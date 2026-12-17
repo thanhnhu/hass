@@ -643,7 +643,6 @@ def direct_home_answer(text):
     lowered = text.lower()
     purifier = PURIFIER_RE.search(lowered)
     ac = AC_RE.search(lowered)
-    fan = re.search(r"\bquạt\b", lowered)
 
     if ROOM_RE.search(lowered) and not ac and not purifier:
         temperature = ha_state("sensor.zhimi_sg_874668291_rmb1_temperature_p_3_7")
@@ -697,18 +696,6 @@ def direct_home_answer(text):
         ha_call("script", "turn_on", {"entity_id": "script.dieuhoa_giam_nhiet"})
         return "Đã giảm nhiệt độ điều hoà."
 
-    if fan and re.search(r"\b(tắt|dừng|ngừng)\b.*xoay|không xoay|đứng yên", lowered):
-        ha_call("input_boolean", "turn_off", {"entity_id": "input_boolean.quat_xoay"})
-        return "Đã tắt quạt xoay."
-    if fan and re.search(r"\b(bật|mở)\b.*xoay|cho.*quạt xoay", lowered):
-        ha_call("input_boolean", "turn_on", {"entity_id": "input_boolean.quat_xoay"})
-        return "Đã bật quạt xoay."
-    if fan and re.search(r"\b(tăng|nâng|mạnh|to)\b", lowered):
-        ha_call("script", "turn_on", {"entity_id": "script.quat_tang_tocdo"})
-        return "Đã tăng tốc độ quạt."
-    if fan and re.search(r"\b(giảm|hạ|nhẹ|nhỏ|yếu)\b", lowered):
-        ha_call("script", "turn_on", {"entity_id": "script.quat_giam_tocdo"})
-        return "Đã giảm tốc độ quạt."
     return None
 
 

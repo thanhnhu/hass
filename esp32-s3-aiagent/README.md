@@ -14,7 +14,7 @@ INMP441 ──I2S──► ESP32-S3 ("Hey Jarvis") ──ESPHome API──► HA
 voice-router
   ├─ "Jarvis ơi, ..."         ──► claude-runner (127.0.0.1:8790) ──► Claude Code (chạy nền)
   │                                   └─ xong: đọc tóm tắt qua loa TV Box + gửi toàn bộ kết quả về điện thoại
-  ├─ Lệnh nhanh (regex)       ──► HA REST: máy lọc, điều hoà, quạt, nhiệt độ phòng
+  ├─ Lệnh nhanh (regex)       ──► HA REST: máy lọc, điều hoà, nhiệt độ phòng
   ├─ Giá vàng / nhạc          ──► PNJ API / music-stream trên TV Box
   └─ Còn lại                  ──► LLM + tools (call_service, get_state, play_music, gold_price, lottery_results)
                                    Gemini 3.5 Flash-Lite → Gemini 3.1 Flash-Lite → OpenRouter free → (Claude, đang tắt)
@@ -33,7 +33,7 @@ voice-router
 | `oracle/stt-proxy/stt_proxy.py` | Server Wyoming STT: Gemini chép lời, Whisper chạy song song làm dự phòng | `/opt/stt-proxy/` |
 | `oracle/claude-runner/CLAUDE.md` | Bối cảnh và quy tắc cho Claude Code khi chạy bằng giọng nói | `/home/ubuntu/voice-claude/` |
 | `oracle/*.py`, `oracle/*.sh` | Script cũ của giai đoạn OpenClaw/Ollama (tham khảo, rollback) | — |
-| `ha/packages/voice_local_vi.yaml`, `ha/custom_sentences/vi/nha.yaml` | Intent local tiếng Việt của HA (điều hoà, quạt) | `/config/` của HA |
+| `ha/packages/voice_local_vi.yaml`, `ha/custom_sentences/vi/nha.yaml` | Intent local tiếng Việt của HA (điều hoà) | `/config/` của HA |
 | `tvbox/music-stream/` | API tìm và stream nhạc YouTube (Oracle bị YouTube chặn IP) | TV Box `:8788` |
 | `tvbox-speaker.*` | MPD làm cầu nối loa Bluetooth của TV Box | TV Box |
 | `compose.yaml` | Tuỳ chọn chạy Whisper + Piper ngay trên TV Box | Không dùng hiện tại |

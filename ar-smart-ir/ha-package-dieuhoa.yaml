@@ -1,0 +1,267 @@
+# Điều hoà Samsung qua AR Smart IR (climate.smartir_climate_1408, phát qua hub IR ESP-12F).
+#
+# Dashboard Remote AirC và giọng nói chỉ nói chuyện với các helper và script bên dưới.
+# Helper đồng bộ hai chiều với climate:
+#   helper đổi -> gọi dịch vụ climate;  climate đổi (card climate, script) -> cập nhật helper.
+# IR là một chiều: bấm remote thật thì HA không biết, dùng script.dieuhoa_dong_bo để gửi lại.
+
+input_boolean:
+  dieuhoa_power:
+    name: Điều hoà
+    icon: mdi:air-conditioner
+input_select:
+  dieuhoa_mode:
+    name: Điều hoà - Chế độ
+    icon: mdi:tune
+    options:
+      - Lạnh
+      - Khô
+      - Quạt
+      - Auto
+
+input_number:
+  dieuhoa_temp:
+    name: Điều hoà - Nhiệt độ
+    min: 16
+    max: 30
+    step: 1
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer
+    mode: box
+automation:
+  # Each AC automation compares the helper with the climate entity first, so a helper
+  # change that came *from* the climate entity (see the last one) sends nothing.
+  - id: dieuhoa_power
+    alias: Điều hoà - Gửi mã bật/tắt
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.dieuhoa_power
+    conditions:
+      - condition: template
+        value_template: >
+          {{ trigger.from_state is not none
+             and trigger.from_state.state in ['on', 'off']
+             and trigger.to_state.state in ['on', 'off']
+             and has_value('climate.smartir_climate_1408')
+             and is_state('input_boolean.dieuhoa_power', 'on')
+                 == is_state('climate.smartir_climate_1408', 'off') }}
+    actions:
+      - if:
+          - condition: state
+            entity_id: input_boolean.dieuhoa_power
+            state: "on"
+        then:
+          - action: script.dieuhoa_dong_bo
+        else:
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: climate.smartir_climate_1408
+            data:
+              hvac_mode: "off"
+
+  - id: dieuhoa_temp
+    alias: Điều hoà - Gửi mã khi đổi nhiệt độ
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: input_number.dieuhoa_temp
+    conditions:
+      - condition: template
+        value_template: >
+          {{ trigger.from_state is not none
+             and trigger.from_state.state not in ['unknown', 'unavailable']
+             and trigger.to_state.state not in ['unknown', 'unavailable']
+             and has_value('climate.smartir_climate_1408')
+             and (states('input_number.dieuhoa_temp') | int)
+                 != (state_attr('climate.smartir_climate_1408', 'temperature') | int(0)) }}
+    actions:
+      # While the unit is off set_temperature only stores the value; changing the
+      # temperature from the remote UI is meant to switch the AC on.
+      - if:
+          - condition: state
+            entity_id: climate.smartir_climate_1408
+            state: "off"
+        then:
+          - action: script.dieuhoa_dong_bo
+            data:
+              bat: true
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.dieuhoa_power
+        else:
+          - action: climate.set_temperature
+            target:
+              entity_id: climate.smartir_climate_1408
+            data:
+              temperature: "{{ states('input_number.dieuhoa_temp') | int }}"
+
+  - id: dieuhoa_mode
+    alias: Điều hoà - Gửi mã khi đổi chế độ
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: input_select.dieuhoa_mode
+    conditions:
+      - condition: template
+        value_template: >
+          {% set m = {'Lạnh': 'cool', 'Khô': 'dry', 'Quạt': 'fan_only', 'Auto': 'heat_cool'} %}
+          {{ trigger.from_state is not none
+             and trigger.from_state.state not in ['unknown', 'unavailable']
+             and trigger.to_state.state not in ['unknown', 'unavailable']
+             and has_value('climate.smartir_climate_1408')
+             and m[states('input_select.dieuhoa_mode')] != states('climate.smartir_climate_1408') }}
+    actions:
+      - action: script.dieuhoa_dong_bo
+        data:
+          bat: true
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.dieuhoa_power
+
+  # Climate -> helpers, for changes made on the climate card. Waits for the entity to
+  # settle so an intermediate state does not overwrite a newer helper value.
+  - id: dieuhoa_climate_sync_helpers
+    alias: Điều hoà - Đồng bộ climate về helper
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: climate.smartir_climate_1408
+        not_from: ["unknown", "unavailable"]
+        not_to: ["unknown", "unavailable"]
+    actions:
+      - delay:
+          seconds: 2
+      - if:
+          - condition: state
+            entity_id: climate.smartir_climate_1408
+            state: "off"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.dieuhoa_power
+        else:
+          - variables:
+              modes: {cool: Lạnh, dry: Khô, fan_only: Quạt, heat_cool: Auto}
+              hvac: "{{ states('climate.smartir_climate_1408') }}"
+          - action: input_number.set_value
+            target:
+              entity_id: input_number.dieuhoa_temp
+            data:
+              value: "{{ state_attr('climate.smartir_climate_1408', 'temperature') | int }}"
+          - if:
+              - condition: template
+                value_template: "{{ hvac in modes }}"
+            then:
+              - action: input_select.select_option
+                target:
+                  entity_id: input_select.dieuhoa_mode
+                data:
+                  option: "{{ modes[hvac] }}"
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.dieuhoa_power
+
+  - id: dieuhoa_tu_tat_8h_sang
+    alias: Điều hoà - Tự tắt lúc 8h sáng
+    mode: single
+    triggers:
+      - trigger: time
+        at: "08:00:00"
+    actions:
+      # Gửi lệnh tắt kể cả khi helper tưởng là đã tắt, để sửa trạng thái lệch.
+      - action: script.dieuhoa_tat
+
+script:
+  # "Bật" while the helper already says on (state drifted, e.g. an IR blaster was unplugged) would
+  # change nothing and send nothing, so re-send the current frame instead.
+  dieuhoa_bat:
+    alias: Điều hoà - Bật
+    icon: mdi:power
+    sequence:
+      - if:
+          - condition: state
+            entity_id: input_boolean.dieuhoa_power
+            state: "on"
+        then:
+          - action: script.dieuhoa_dong_bo
+        else:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.dieuhoa_power
+
+  dieuhoa_tat:
+    alias: Điều hoà - Tắt
+    icon: mdi:power-off
+    sequence:
+      - if:
+          - condition: state
+            entity_id: input_boolean.dieuhoa_power
+            state: "off"
+        then:
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: climate.smartir_climate_1408
+            data:
+              hvac_mode: "off"
+        else:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.dieuhoa_power
+
+  dieuhoa_tang_nhiet:
+    alias: Điều hoà - Tăng nhiệt độ
+    icon: mdi:thermometer-plus
+    sequence:
+      - action: input_number.increment
+        target:
+          entity_id: input_number.dieuhoa_temp
+
+  dieuhoa_giam_nhiet:
+    alias: Điều hoà - Giảm nhiệt độ
+    icon: mdi:thermometer-minus
+    sequence:
+      - action: input_number.decrement
+        target:
+          entity_id: input_number.dieuhoa_temp
+
+  # Sends the full state held in the helpers (mode + temperature) to the AC, or "off".
+  # `bat: true` sends the on-state even if the power helper still says off.
+  dieuhoa_dong_bo:
+    alias: Điều hoà - Đồng bộ lại
+    icon: mdi:sync
+    mode: queued
+    sequence:
+      - if:
+          - condition: template
+            value_template: >
+              {{ (bat | default(false)) or is_state('input_boolean.dieuhoa_power', 'on') }}
+        then:
+          - variables:
+              hvac: >
+                {{ {'Lạnh': 'cool', 'Khô': 'dry', 'Quạt': 'fan_only', 'Auto': 'heat_cool'}[states('input_select.dieuhoa_mode')] }}
+              temp: "{{ states('input_number.dieuhoa_temp') | int }}"
+          # set_temperature transmits by itself when the unit is already on, and only
+          # stores the value when it is off -- then set_hvac_mode sends the one frame.
+          - if:
+              - condition: template
+                value_template: >
+                  {{ temp | int != state_attr('climate.smartir_climate_1408', 'temperature') | int(0)
+                     or is_state('climate.smartir_climate_1408', 'off') }}
+            then:
+              - action: climate.set_temperature
+                target:
+                  entity_id: climate.smartir_climate_1408
+                data:
+                  temperature: "{{ temp }}"
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: climate.smartir_climate_1408
+            data:
+              hvac_mode: "{{ hvac }}"
+        else:
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: climate.smartir_climate_1408
+            data:
+              hvac_mode: "off"

@@ -28,27 +28,6 @@ intents:
       - sentences:
           - "(chuyển|chỉnh|để|đặt|bật) <dieu_hoa> [(sang|qua|về)] [chế độ] {che_do}"
           - "(chuyển|chỉnh|bật) [sang] chế độ {che_do} [<dieu_hoa>]"
-  QuatTangTocDo:
-    data:
-      - sentences:
-          - "(tăng|nâng) [tốc độ] quạt [lên]"
-          - "quạt (mạnh|to) (lên|hơn)"
-  QuatGiamTocDo:
-    data:
-      - sentences:
-          - "(giảm|hạ) [tốc độ] quạt [xuống]"
-          - "quạt (nhẹ|nhỏ|yếu) (lại|xuống|hơn)"
-  QuatXoayBat:
-    data:
-      - sentences:
-          - "(bật|mở|cho) [chế độ] quạt xoay"
-          - "(bật|mở) xoay quạt"
-  QuatXoayTat:
-    data:
-      - sentences:
-          - "(tắt|dừng|ngừng) [chế độ] quạt xoay"
-          - "(tắt|dừng|ngừng) xoay quạt"
-          - "quạt (đứng yên|đừng xoay|không xoay)"
   MayLocBat:
     data:
       - sentences:

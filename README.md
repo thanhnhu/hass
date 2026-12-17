@@ -5,26 +5,28 @@ nói tiếng Việt (micro ESP32-S3 → Home Assistant Assist → voice-router, 
 
 Hạ tầng hiện tại: Home Assistant trên TV Box `192.168.2.18`; Whisper, Piper, voice-router và
 claude-runner trên Oracle (`100.92.183.123`); TV Box phát âm thanh Bluetooth và chạy music-stream.
-Firmware ESPHome build trong WSL Debian (virtualenv `esphome_v2`).
+Firmware ESPHome build trên VPS Oracle (`ssh oracle`), không build trên Windows/WSL: xem [CLAUDE.md](CLAUDE.md).
 
 | Thư mục | Phần cứng | Hostname / IP | Vai trò hiện tại |
 |---|---|---|---|
-| `esp-12f/` | ESP-12F (ESP8266) | `esphome-hub-ir` / `192.168.2.15` | **Hub IR đang dùng**: phát/thu IR + cảm biến HDC1080 |
+| `esp-12f/` | ESP-12F (ESP8266) | `esphome-hub-ir` / `192.168.2.4` | **Hub IR đang dùng**: phát/thu IR + cảm biến HDC1080 |
 | [`esp32-s3-aiagent/`](esp32-s3-aiagent/README.md) | ESP32-S3 + micro INMP441 | `esphome-esp32-s3` / `192.168.2.12` (DHCP) | **Đang chạy trên board**: wake word + micro cho Assist |
 | `esp32-s3/` | ESP32-S3 + module IR | `esphome-esp32-s3` / `192.168.2.12` (DHCP) | Firmware IR **thử nghiệm** trên board ESP32-S3 (luân phiên với aiagent) |
-| `tuya-ir/` | Tuya Smart IR S06 | theo `secrets.yaml` của HA | Phát IR qua LAN bằng `local_key` |
+| `tuya-s06-ir/` | Tuya Smart IR S06 (firmware Tuya cũ) | — | **Đã ngừng dùng** (gỡ khỏi HA 2026-12-17), giữ lại để tham khảo |
+| [`ar-smart-ir/`](ar-smart-ir/ha-package-dieuhoa.yaml) | — (cấu hình HA) | `climate.smartir_climate_1408` | Package HA điều hoà: helper, script, đồng bộ hai chiều với climate, tự tắt 8h sáng |
+| [`tuya-s06-ir-esphome/`](tuya-s06-ir-esphome/README.md) | Tuya IR S06 (CB3S / BK7231N) | `esphome-s06-ir` | Firmware ESPHome proxy IR (thay thế `tuya-s06-ir/`), chưa nạp |
 
 > `esp32-s3` và `esp32-s3-aiagent` dùng chung một board và hostname — chỉ nạp một trong hai.
-> Khi board chạy firmware micro, service `esphome.esphome_esp32_s3_send_ir_code` không tồn tại;
-> các automation trong `tuya-ir/ha-package-tuya-ir.yaml` vẫn chạy nhờ `continue_on_error: true`.
 
 WiFi của mọi firmware lấy từ `secrets.yaml` (`wifi_ssid`, `wifi_password`) trong từng thư mục —
 file này đã được `.gitignore`, không commit.
 
-### Build / nạp firmware (WSL Debian)
+### Build / nạp firmware
+
+> Các lệnh dưới là cách WSL cũ (đã bỏ). Chạy cùng lệnh `esphome` trên oracle, đổi đường dẫn cho khớp nơi để source ở đó.
 
 ```bash
-# Thay <dir>/<file>.yaml bằng esp-12f/esp-12f.yaml, esp32-s3-aiagent/aiagent.yaml, ...
+# Thay <dir>/<file>.yaml bằng esp-12f/esp-12f.init.yaml, esp32-s3-aiagent/aiagent.yaml, ...
 wsl -d Debian -e /home/admin/esphome_v2/bin/esphome config  /mnt/d/Working/Projects/hass/<dir>/<file>.yaml
 wsl -d Debian -e /home/admin/esphome_v2/bin/esphome run     /mnt/d/Working/Projects/hass/<dir>/<file>.yaml --device <IP> --no-logs
 wsl -d Debian -e /home/admin/esphome_v2/bin/esphome logs    /mnt/d/Working/Projects/hass/<dir>/<file>.yaml --device <IP>
@@ -54,16 +56,14 @@ OpenClaw và Ollama trên Oracle đã được disable (không xoá); cách roll
 ## 2. Hub IR ESP-12F (`esp-12f/`)
 
 - ESP8266, phát IR ở **GPIO13**, thu IR ở **GPIO12**, cảm biến HDC1080 (I2C SDA=GPIO2, SCL=GPIO0).
-- Expose `climate.esphome_hub_ir_dieu_hoa_samsung` (dùng nhiệt độ/độ ẩm HDC1080), proxy IR, và
-  service `esphome.esphome_hub_ir_send_ir_code` (tham số `code`).
-- `esp-12f.init.yaml`: firmware tối giản để nạp lần đầu; `esp-12f.yaml`: firmware đầy đủ.
+- **Đang chạy `esp-12f.init.yaml`**: chỉ expose proxy IR (`infrared.esphome_hub_ir_ir_transmitter` / `_receiver`)
+  và cảm biến. Điều hoà Samsung do integration **AR Smart IR** điều khiển qua proxy này (`climate.smartir_climate_1408`).
+- `esp-12f.yaml` là firmware custom cũ (climate raw + service `send_ir_code`), không còn dùng.
 - Web server tắt để tiết kiệm RAM ESP8266.
-- Package `tuya-ir/ha-package-tuya-ir.yaml` gửi mỗi mã qua **cả ba bộ phát song song** (script `ir_gui_ma`, các
-  automation gọi kiểu `script.turn_on` để không phải chờ): hub ESP-12F, Tuya S06, ESP32-S3. Cắm bộ nào cũng được.
-  - Tuya rút ra thì `tuya_ir.send_code` chỉ báo lỗi sau 20 đến 30 giây; chạy song song nên không làm trễ hub.
-  - Hub ESP-12F và ESP32-S3 chỉ được gọi khi thực thể `climate` của chúng đang online. Nếu không, action
-    ESPHome có thể "không tồn tại" (board tắt từ lúc HA khởi động, hoặc ESP32-S3 đang chạy firmware giọng nói),
-    và lỗi này `continue_on_error` không bắt được, làm dừng cả chuỗi.
+- Package [`ar-smart-ir/ha-package-dieuhoa.yaml`](ar-smart-ir/ha-package-dieuhoa.yaml) (chép vào `/config/packages/dieuhoa.yaml`):
+  dashboard Remote AirC và giọng nói dùng các helper/script `dieuhoa_*` trong đó. Helper đồng bộ hai chiều với
+  `climate.smartir_climate_1408` (AR Smart IR, phát qua hub). Automation `Điều hoà - Tự tắt lúc 8h sáng` chạy mỗi ngày.
+- Quạt chưa có điều khiển trong HA (đã gỡ cùng Tuya S06 cũ): sẽ thêm lại bằng AR Smart IR.
 - "Bật" khi HA đã tưởng là bật (hoặc "Tắt" khi đã tưởng là tắt) vẫn gửi lại mã, để sửa trạng thái lệch.
 
 ---
@@ -101,13 +101,13 @@ esp32-s3/
 ### Tích hợp Home Assistant (khi nạp firmware này)
 1. Expose thực thể climate "Điều Hoà Samsung" (Cool, Dry, Fan only, Auto, 18–30°C) và service
    `esphome.esphome_esp32_s3_send_ir_code`.
-2. `tuya-ir/ha-package-tuya-ir.yaml` bắn song song `tuya_ir.send_code` và
+2. `tuya-s06-ir/ha-package-tuya-ir.yaml` bắn song song `tuya_ir.send_code` và
    `esphome.esphome_esp32_s3_send_ir_code`, cả hai có `continue_on_error: true`.
 3. `esp32-s3/ha-package-esphome-ir.yaml` là package thay thế chỉ dùng ESP32-S3 (không dùng song song với `tuya_ir.yaml`).
 
 ---
 
-## 4. Giải pháp Tuya Smart IR S06 (`tuya-ir/`)
+## 4. Giải pháp Tuya Smart IR S06 (`tuya-s06-ir/`)
 
 Sau khi lấy `local_key` một lần, mọi lệnh đi thẳng từ Home Assistant tới thiết bị qua LAN — không qua cloud Tuya.
 
@@ -130,7 +130,7 @@ Home Assistant ──► custom_components/tuya_ir ──► tinytuya ──► 
 ## Cấu trúc Tuya S06
 
 ```
-tuya-ir/
+tuya-s06-ir/
 ├── custom_components/tuya_ir/     # chép vào /config/custom_components/
 │   ├── __init__.py                #   services: send_code, learn_code, delete_code
 │   ├── manifest.json              #   HA tự cài tinytuya từ requirements
