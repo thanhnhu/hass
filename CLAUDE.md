@@ -24,3 +24,10 @@ Không build trên máy Windows này và không dùng WSL (kể cả `wsl -d Deb
 - Config cũ còn ở `/DATA/AppData/big-bear-home-assistant` (container `big-bear-home-assistant`, đang dừng) làm đường lùi; được phép xoá sau khi mọi thứ ổn định.
 - Integration `extended_openai_conversation` đã sửa `manifest.json` (`openai>=2.21.0`, bỏ cận `<3`) vì HA 2026.12 ghim `openai==3.26.0`; bản trong repo: `esp32-s3-aiagent/compat/extended_openai_conversation/manifest.json`. Cập nhật lại integration này phải sửa lại như vậy.
 - Điều hoà: `ar-smart-ir/ha-package-dieuhoa.yaml` (chép vào `/opt/homeassistant/config/packages/dieuhoa.yaml`).
+- **AR Smart IR đã vá tay** (mất khi cập nhật integration, phải vá lại): `custom_components/ar_smart_ir/fan.py`, hàm `send_command`,
+  thêm nhánh `elif isinstance(self._commands.get("default"), dict): command = self._commands["default"][speed]`
+  (bản gốc 1.7.4 bỏ sót lớp `default` của codeset quạt, gây `KeyError`).
+- Quạt Mitsubishi phòng khách dùng codeset tự tạo `ar-smart-ir/fan-mitsubishi-phong-khach.json`
+  (chép vào `/opt/homeassistant/config/ar_smart_ir_import/fan/9001.json`, rồi gọi `ar_smart_ir.import_codes`).
+  Quạt IR chỉ có nút nguồn toggle nên HA không có nút "bật" riêng: bật bằng cách chọn tốc độ.
+
