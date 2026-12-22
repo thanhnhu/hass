@@ -1,0 +1,15 @@
+[Unit]
+Description=Wyoming text-to-speech with VieNeu-TTS v3 Nano
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/vieneu-tts/venv/bin/python /opt/vieneu-tts/vieneu_tts.py
+DynamicUser=yes
+StateDirectory=vieneu-tts
+Environment=HOME=/var/lib/vieneu-tts HF_HOME=/var/lib/vieneu-tts/hf
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

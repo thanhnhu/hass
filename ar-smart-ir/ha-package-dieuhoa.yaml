@@ -1,4 +1,4 @@
-# Điều hoà Samsung qua AR Smart IR (climate.smartir_climate_1408, phát qua hub IR ESP-12F).
+# Điều hoà Samsung qua Smart IR Hub (climate.dieu_hoa_samsung, phát qua hub IR ESP-12F).
 #
 # Dashboard Remote AirC và giọng nói chỉ nói chuyện với các helper và script bên dưới.
 # Helper đồng bộ hai chiều với climate:
@@ -43,9 +43,9 @@ automation:
           {{ trigger.from_state is not none
              and trigger.from_state.state in ['on', 'off']
              and trigger.to_state.state in ['on', 'off']
-             and has_value('climate.smartir_climate_1408')
+             and has_value('climate.dieu_hoa_samsung')
              and is_state('input_boolean.dieuhoa_power', 'on')
-                 == is_state('climate.smartir_climate_1408', 'off') }}
+                 == is_state('climate.dieu_hoa_samsung', 'off') }}
     actions:
       - if:
           - condition: state
@@ -56,7 +56,7 @@ automation:
         else:
           - action: climate.set_hvac_mode
             target:
-              entity_id: climate.smartir_climate_1408
+              entity_id: climate.dieu_hoa_samsung
             data:
               hvac_mode: "off"
 
@@ -72,15 +72,15 @@ automation:
           {{ trigger.from_state is not none
              and trigger.from_state.state not in ['unknown', 'unavailable']
              and trigger.to_state.state not in ['unknown', 'unavailable']
-             and has_value('climate.smartir_climate_1408')
+             and has_value('climate.dieu_hoa_samsung')
              and (states('input_number.dieuhoa_temp') | int)
-                 != (state_attr('climate.smartir_climate_1408', 'temperature') | int(0)) }}
+                 != (state_attr('climate.dieu_hoa_samsung', 'temperature') | int(0)) }}
     actions:
       # While the unit is off set_temperature only stores the value; changing the
       # temperature from the remote UI is meant to switch the AC on.
       - if:
           - condition: state
-            entity_id: climate.smartir_climate_1408
+            entity_id: climate.dieu_hoa_samsung
             state: "off"
         then:
           - action: script.dieuhoa_dong_bo
@@ -92,7 +92,7 @@ automation:
         else:
           - action: climate.set_temperature
             target:
-              entity_id: climate.smartir_climate_1408
+              entity_id: climate.dieu_hoa_samsung
             data:
               temperature: "{{ states('input_number.dieuhoa_temp') | int }}"
 
@@ -109,8 +109,8 @@ automation:
           {{ trigger.from_state is not none
              and trigger.from_state.state not in ['unknown', 'unavailable']
              and trigger.to_state.state not in ['unknown', 'unavailable']
-             and has_value('climate.smartir_climate_1408')
-             and m[states('input_select.dieuhoa_mode')] != states('climate.smartir_climate_1408') }}
+             and has_value('climate.dieu_hoa_samsung')
+             and m[states('input_select.dieuhoa_mode')] != states('climate.dieu_hoa_samsung') }}
     actions:
       - action: script.dieuhoa_dong_bo
         data:
@@ -126,7 +126,7 @@ automation:
     mode: restart
     triggers:
       - trigger: state
-        entity_id: climate.smartir_climate_1408
+        entity_id: climate.dieu_hoa_samsung
         not_from: ["unknown", "unavailable"]
         not_to: ["unknown", "unavailable"]
     actions:
@@ -134,7 +134,7 @@ automation:
           seconds: 2
       - if:
           - condition: state
-            entity_id: climate.smartir_climate_1408
+            entity_id: climate.dieu_hoa_samsung
             state: "off"
         then:
           - action: input_boolean.turn_off
@@ -143,12 +143,12 @@ automation:
         else:
           - variables:
               modes: {cool: Lạnh, dry: Khô, fan_only: Quạt, heat_cool: Auto}
-              hvac: "{{ states('climate.smartir_climate_1408') }}"
+              hvac: "{{ states('climate.dieu_hoa_samsung') }}"
           - action: input_number.set_value
             target:
               entity_id: input_number.dieuhoa_temp
             data:
-              value: "{{ state_attr('climate.smartir_climate_1408', 'temperature') | int }}"
+              value: "{{ state_attr('climate.dieu_hoa_samsung', 'temperature') | int }}"
           - if:
               - condition: template
                 value_template: "{{ hvac in modes }}"
@@ -201,7 +201,7 @@ script:
         then:
           - action: climate.set_hvac_mode
             target:
-              entity_id: climate.smartir_climate_1408
+              entity_id: climate.dieu_hoa_samsung
             data:
               hvac_mode: "off"
         else:
@@ -246,22 +246,22 @@ script:
           - if:
               - condition: template
                 value_template: >
-                  {{ temp | int != state_attr('climate.smartir_climate_1408', 'temperature') | int(0)
-                     or is_state('climate.smartir_climate_1408', 'off') }}
+                  {{ temp | int != state_attr('climate.dieu_hoa_samsung', 'temperature') | int(0)
+                     or is_state('climate.dieu_hoa_samsung', 'off') }}
             then:
               - action: climate.set_temperature
                 target:
-                  entity_id: climate.smartir_climate_1408
+                  entity_id: climate.dieu_hoa_samsung
                 data:
                   temperature: "{{ temp }}"
           - action: climate.set_hvac_mode
             target:
-              entity_id: climate.smartir_climate_1408
+              entity_id: climate.dieu_hoa_samsung
             data:
               hvac_mode: "{{ hvac }}"
         else:
           - action: climate.set_hvac_mode
             target:
-              entity_id: climate.smartir_climate_1408
+              entity_id: climate.dieu_hoa_samsung
             data:
               hvac_mode: "off"

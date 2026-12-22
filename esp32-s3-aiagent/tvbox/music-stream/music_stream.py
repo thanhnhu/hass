@@ -16,6 +16,37 @@ STALE_EXTRACT_AGE = 1800
 CANDIDATES = 3
 FIRST_AUDIO_TIMEOUT = 20
 ID_RE = re.compile(r"[A-Za-z0-9_-]{6,20}")
+# The Bluetooth speaker is whatever MPD plays to, so there is only one place to change it.
+MPD_CONF = os.environ.get("MPD_CONF", "/DATA/AppData/tvbox-speaker/mpd.conf")
+SINK_RE = re.compile(r'sink\s+"bluez_output\.((?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2})')
+STREAMS_REMEMBERED = 20
+# First id of a /stream request -> "starting", "playing" (audio is being delivered) or "failed".
+_streams = {}
+
+
+def speaker_connected():
+    """Is the Bluetooth speaker connected? None when that cannot be told."""
+    try:
+        with open(MPD_CONF, encoding="utf-8") as conf:
+            address = SINK_RE.search(conf.read()).group(1).upper()
+        output = subprocess.run(
+            ["busctl", "get-property", "org.bluez", f"/org/bluez/hci0/dev_{address}", "org.bluez.Device1", "Connected"],
+            capture_output=True, text=True, timeout=4,
+        )
+    except (OSError, AttributeError, subprocess.SubprocessError) as error:
+        print(f"speaker check failed: {type(error).__name__}", flush=True)
+        return None
+    connected = {"b true": True, "b false": False}.get(output.stdout.strip())
+    if connected is None:
+        print(f"speaker check failed: {output.stderr.strip()[:200]}", flush=True)
+    return connected
+
+
+def remember_stream(video_id, state):
+    _streams.pop(video_id, None)
+    _streams[video_id] = state
+    while len(_streams) > STREAMS_REMEMBERED:
+        _streams.pop(next(iter(_streams)))
 
 
 def clean_stale_extracts():
@@ -104,6 +135,10 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         if url.path == "/health":
             return self.send_json(200, {"ok": True})
+        if url.path == "/speaker":
+            return self.send_json(200, {"connected": speaker_connected()})
+        if url.path.startswith("/stream-state/"):
+            return self.send_json(200, {"state": _streams.get(url.path.split("/")[2], "unknown")})
         if url.path == "/search":
             query = urllib.parse.parse_qs(url.query).get("q", [""])[0].strip()
             if not query:
@@ -122,6 +157,7 @@ class Handler(BaseHTTPRequestHandler):
         video_ids = [item for item in video_ids if ID_RE.fullmatch(item)][:CANDIDATES]
         if not video_ids:
             return self.send_json(400, {"error": "bad id"})
+        remember_stream(video_ids[0], "starting")
         for attempt, video_id in enumerate(video_ids, start=1):
             processes = start_pipeline(video_id)
             chunk = first_audio(processes[1])
@@ -130,6 +166,7 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"stream {video_id} produced no audio (attempt {attempt}/{len(video_ids)})", flush=True)
                 continue
             print(f"stream {video_id} playing (attempt {attempt}/{len(video_ids)})", flush=True)
+            remember_stream(video_ids[0], "playing")
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
             self.end_headers()
@@ -142,6 +179,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 stop_pipeline(processes)
             return
+        remember_stream(video_ids[0], "failed")
         self.send_json(404, {"error": "no playable source"})
 
 

@@ -40,14 +40,13 @@ class RunnerTests(unittest.TestCase):
         process.communicate.return_value = (json.dumps({"result": "TÓM TẮT: Xong.", "is_error": False, "session_id": "s2"}), "")
         with patch.dict(os.environ, {"HA_TOKEN": "secret"}), \
                 patch.object(runner.subprocess, "Popen", return_value=process) as popen, \
-                patch.object(runner, "ha_call") as ha_call:
+                patch.object(runner, "announce") as announce:
             runner.run_task("kiểm tra", None)
         self.assertNotIn("HA_TOKEN", popen.call_args.kwargs["env"])
         self.assertEqual(runner._state["session_id"], "s2")
         self.assertEqual(runner._state["last"]["summary"], "Xong.")
-        announce = ha_call.call_args_list[0].args
-        self.assertEqual(announce[:2], ("tts", "speak"))
-        self.assertEqual(announce[2]["message"], "Claude báo: Xong.")
+        announce.assert_called_once_with("Claude báo: Xong.")
+        self.assertLess(runner.status()["last_age"], 5)
 
     def test_telegram_task_replies_in_chat_not_on_speaker(self):
         process = MagicMock(returncode=0)
@@ -61,12 +60,11 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("RAM trống 19 GiB.", text)
 
     def test_voice_task_is_read_aloud_and_telegram_only_as_fallback(self):
-        with patch.object(runner, "TELEGRAM_NOTIFY_CHAT", 7), patch.object(runner, "ha_call", return_value=True) as ha_call,                 patch.object(runner, "telegram_send", return_value=True) as send:
+        with patch.object(runner, "TELEGRAM_NOTIFY_CHAT", 7), patch.object(runner, "announce", return_value=True) as announce,                 patch.object(runner, "telegram_send", return_value=True) as send:
             runner.report("kiểm tra RAM", True, "Chi tiết..." + chr(10) + "TÓM TẮT: Còn 19 GiB.")
-        self.assertEqual([call.args[:2] for call in ha_call.call_args_list], [("tts", "speak")])
-        self.assertEqual(ha_call.call_args.args[2]["message"], "Claude báo: Còn 19 GiB.")
+        announce.assert_called_once_with("Claude báo: Còn 19 GiB.")
         send.assert_not_called()
-        with patch.object(runner, "TELEGRAM_NOTIFY_CHAT", 7), patch.object(runner, "ha_call", return_value=False),                 patch.object(runner, "telegram_send", return_value=True) as send:
+        with patch.object(runner, "TELEGRAM_NOTIFY_CHAT", 7), patch.object(runner, "announce", return_value=False),                 patch.object(runner, "telegram_send", return_value=True) as send:
             runner.report("kiểm tra RAM", True, "TÓM TẮT: Còn 19 GiB.")
         self.assertEqual(send.call_args.args[0], 7)
 
@@ -79,11 +77,44 @@ class RunnerTests(unittest.TestCase):
     def test_failure_is_announced_as_error(self):
         process = MagicMock(returncode=0)
         process.communicate.return_value = (json.dumps({"result": "Not logged in · Please run /login", "is_error": True}), "")
-        with patch.object(runner.subprocess, "Popen", return_value=process), patch.object(runner, "ha_call") as ha_call:
+        with patch.object(runner.subprocess, "Popen", return_value=process), patch.object(runner, "announce") as announce:
             runner.run_task("kiểm tra", None)
-        self.assertIn("gặp lỗi", ha_call.call_args_list[0].args[2]["message"])
+        announce.assert_called_once_with(runner.LOGGED_OUT_SPEECH)
         self.assertIsNone(runner._state["running"])
-        self.assertFalse(runner.status()["logged_in"])
+        with patch.object(runner, "has_credentials", return_value=True), \
+                patch.object(runner, "credentials_changed_since_failure", return_value=False):
+            self.assertFalse(runner.status()["logged_in"])
+
+    def test_expired_login_is_recognised_and_never_read_in_english(self):
+        # Real message of 22/12/2026, which the Vietnamese voice turned into "Thai".
+        error = ("Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth "
+                 "login` to sign in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs")
+        self.assertEqual(runner.speech_for(False, error), (runner.LOGGED_OUT_SPEECH, False))
+
+    def test_other_english_text_goes_to_telegram_instead_of_the_voice(self):
+        with patch.object(runner, "TELEGRAM_NOTIFY_CHAT", 7), patch.object(runner, "announce", return_value=True) as announce, \
+                patch.object(runner, "telegram_send", return_value=True) as send:
+            runner.report("tìm vé", False, "API Error: 529 the service is overloaded, please try again later")
+            runner.report("quét bluetooth", True, "I scanned Bluetooth for 20 seconds and found six devices nearby.")
+        spoken = [call.args[0] for call in announce.call_args_list]
+        self.assertEqual(len(spoken), 2)
+        self.assertFalse(any(runner.sounds_foreign(message) for message in spoken))
+        self.assertEqual([call.args[0] for call in send.call_args_list], [7, 7])
+        self.assertIn("529", send.call_args_list[0].args[1])
+
+    def test_vietnamese_with_names_and_numbers_is_still_read(self):
+        for text in ("Xong.", "Còn 19 GiB.", "Đã cài htop, gõ htop để dùng.",
+                     "Vé Vietnam Airlines Hà Nội đi Sài Gòn ngày mai từ 1.290.000 đồng, Vietjet khoảng 890 nghìn.",
+                     "quá 20 phút nên đã dừng"):
+            self.assertFalse(runner.sounds_foreign(text), text)
+
+    def test_login_is_checked_at_startup(self):
+        for output, expected in (('{"loggedIn": false}', False), ('{"loggedIn": true}', True), ("not json", True)):
+            runner._state["logged_in"] = True
+            with patch.object(runner.subprocess, "run", return_value=MagicMock(stdout=output)), \
+                    patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": ""}):
+                runner.check_login()
+            self.assertEqual(runner._state["logged_in"], expected, output)
 
 
 if __name__ == "__main__":

@@ -1,10 +1,20 @@
+import array
 import asyncio
+import io
 import json
 import unittest
 import urllib.error
+from unittest import mock
 from unittest.mock import patch
 
 import stt_proxy
+
+
+FORMAT = {"rate": 16000, "width": 2, "channels": 1}
+
+
+def tone(level, seconds):
+    return array.array("h", [level, -level] * int(8000 * seconds)).tobytes()
 
 
 class FakeReader:
@@ -62,7 +72,7 @@ class ProxyTests(unittest.TestCase):
     def transcribe_session(self):
         fmt = {"rate": 16000, "width": 2, "channels": 1}
         return session(("transcribe", {"language": "vi"}), ("audio-start", fmt),
-                       ("audio-chunk", fmt, b"\x00\x01" * 800), ("audio-stop",))
+                       ("audio-chunk", fmt, tone(1000, 1)), ("audio-stop",))
 
     def test_gemini_answer_wins_over_parallel_whisper(self):
         async def whisper(pcm, fmt, language):
@@ -111,6 +121,41 @@ class ProxyTests(unittest.TestCase):
             result = self.run_session(self.transcribe_session())
         self.assertEqual(result[0][1]["text"], stt_proxy.STT_ERROR_TEXT)
         gemini.assert_called_once()
+
+
+class SilenceTest(unittest.TestCase):
+    def run_with(self, pcm):
+        async def gemini(_):
+            return "bật tivi", "model"
+
+        async def whisper(*_):
+            await asyncio.sleep(5)
+
+        with mock.patch.object(stt_proxy, "gemini_hedged", gemini), mock.patch.object(stt_proxy, "GEMINI_KEY", "x"), \
+                mock.patch.object(stt_proxy, "whisper_transcribe", whisper), mock.patch.object(stt_proxy, "log"):
+            return asyncio.run(stt_proxy.transcribe(pcm, FORMAT, "vi"))
+
+    def test_beep_then_silence_is_no_command(self):
+        self.assertEqual(self.run_with(tone(10000, 0.4) + tone(20, 2)), "")
+
+    def test_cut_off_recording_is_no_command(self):
+        self.assertEqual(self.run_with(tone(10000, 0.3)), "")
+
+    def test_quiet_speech_still_counts(self):
+        self.assertEqual(self.run_with(tone(10000, 0.4) + tone(620, 1)), "bật tivi")
+
+
+class GeminiAnswerTest(unittest.TestCase):
+    def answer(self, text):
+        body = json.dumps({"candidates": [{"content": {"parts": [{"text": text}]}}]}).encode()
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(body)):
+            return stt_proxy.gemini_transcribe(b"")
+
+    def test_no_speech_marker_becomes_empty(self):
+        self.assertEqual(self.answer("[không có lời nói]\n"), "")
+
+    def test_text_is_kept(self):
+        self.assertEqual(self.answer('"Tắt nhạc đi."\n'), "Tắt nhạc đi.")
 
 
 if __name__ == "__main__":

@@ -2,10 +2,16 @@ esphome:
   name: esphome-esp32-s3
   friendly_name: ESPHome ESP32 S3
   on_boot:
-    priority: -100
-    then:
-      - delay: 8s
-      - script.execute: start_wake_word
+    # The wake word models expect unhurried English. An 8 ms feature step instead of 10 ms makes them hear
+    # everything 20% slower: two real calls of this home went from 0.58 and 0.71 to 0.85 and 0.89.
+    # Must run before the setup of micro_wake_word (priority 100), which reads the step once.
+    - priority: 600
+      then:
+        - lambda: id(wake_word_detector).set_features_step_size(8);
+    - priority: -100
+      then:
+        - delay: 8s
+        - script.execute: start_wake_word
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -28,9 +34,20 @@ wifi:
 # Expose ESPHome Native API to Home Assistant (unencrypted unless api.encryption is configured)
 api:
   homeassistant_services: true
+  actions:
+    # voice-router calls this right before it has a result read aloud: the mic opens afterwards, as after a
+    # normal answer.
+    - action: listen_after_announcement
+      then:
+        - script.execute: expect_follow_up
 logger:
 
 globals:
+  # The chosen pipeline speaks with Mỹ Duyên's voice; "Dạ, em nghe" follows it.
+  - id: voice_my_duyen
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
   - id: continuous_conversation
     type: bool
     restore_value: no
@@ -63,6 +80,29 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  # A song is loaded on the board speaker, and a conversation or an announcement paused it.
+  - id: music_active
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: music_paused
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Open the mic after the announcement that is playing or about to come.
+  - id: listen_after
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # millis() of the last "Hey Jarvis" or button press.
+  - id: called_at
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: announcing
+    type: bool
+    restore_value: no
+    initial_value: 'false'
 
 ota:
   - platform: esphome
@@ -87,22 +127,43 @@ speaker:
     channel: mono
     sample_rate: 48000
     bits_per_sample: 16bit
+    buffer_duration: 200ms   # music that is already buffered keeps playing after a pause
+  # Two inputs, so that a song can play here without blocking the voice (and the wake word).
+  - platform: mixer
+    id: speaker_mixer
+    output_speaker: board_speaker
+    num_channels: 1
+    source_speakers:
+      - id: voice_input
+        timeout: never
+      - id: music_input
+        timeout: never
 
 # Spoken answers, "Dạ, em nghe" and the beep play here, right next to the mic, so the firmware knows
-# exactly when they end. Music keeps playing on the TV box Bluetooth speaker.
+# exactly when they end. Songs play on the TV box Bluetooth speaker; voice-router sends them here only
+# while that speaker is not connected (media pipeline, i.e. play_media without "announce").
+# "Hey Jarvis" still works over a song: simulated with the levels this mic measures, 9 of 10 calls are heard
+# while the song is as loud as the answers, and 14 min of songs caused no false trigger.
 media_player:
   - platform: speaker
     id: board_player
     name: "Loa ESP32"
     volume_initial: 0.8
     announcement_pipeline:
-      speaker: board_speaker
+      speaker: voice_input
+      format: FLAC
+      num_channels: 1
+      sample_rate: 48000
+    media_pipeline:
+      speaker: music_input
       format: FLAC
       num_channels: 1
       sample_rate: 48000
     files:
       - id: wake_sound
         file: sounds/wake.wav
+      - id: wake_sound_my_duyen
+        file: sounds/wake-my-duyen.wav
       - id: beep_sound
         file: sounds/beep.wav
     # Something else is being read aloud on this speaker (Claude's result, a Home Assistant notification):
@@ -110,26 +171,42 @@ media_player:
     # speaker took that speech for a new command, so close the conversation and mute the wake word
     # until it has finished.
     on_announcement:
+      - lambda: id(announcing) = true;
       - if:
           condition:
             lambda: return !id(response_audio_pending) && !id(own_sound_playing);
           then:
             - lambda: id(external_announcement) = true;
+            - script.execute: pause_music
             - if:
                 condition:
                   lambda: return id(continuous_conversation);
                 then:
+                  - lambda: id(listen_after) = true;
                   - script.execute: end_conversation
             - delay: 50ms
             - micro_wake_word.stop: {id: wake_word_detector}
+    # After an announcement the player goes back to idle, or to the song under it (playing or paused).
     on_idle:
-      - lambda: id(own_sound_playing) = false;
+      - lambda: |-
+          id(music_active) = false;
+          id(music_paused) = false;
+      - script.execute: announcement_done
+    on_play:
+      - lambda: |-
+          id(music_active) = true;
+          id(music_requested) = false;
+      - script.execute: announcement_done
+      # The song was ready while somebody is talking to the assistant again: it waits.
       - if:
           condition:
-            lambda: return id(external_announcement);
+            lambda: return id(continuous_conversation);
           then:
-            - lambda: id(external_announcement) = false;
-            - script.execute: start_wake_word
+            - script.execute: pause_music
+    on_pause:
+      # Paused by hand in Home Assistant, not by a conversation: it stays paused.
+      - lambda: if (!id(music_paused)) id(music_active) = false;
+      - script.execute: announcement_done
 
 microphone:
   - platform: i2s_audio
@@ -151,6 +228,22 @@ microphone:
           static int32_t peak = 0;
           static int64_t sample_sum = 0;
           static uint64_t squared_sum = 0;
+          // Best wake word score of the second (the average the detector compares with the cutoff), to tell
+          // "heard it, but scored too low" from "not listening". The scores have no public getter.
+          struct Score : esphome::micro_wake_word::StreamingModel {
+            static float of(esphome::micro_wake_word::StreamingModel *model) {
+              const auto &recent = model->*(&Score::recent_streaming_probabilities_);
+              if (!model->is_enabled() || recent.empty()) return 0;
+              uint32_t sum = 0;
+              for (uint8_t probability : recent) sum += probability;
+              return sum / (255.0f * recent.size());
+            }
+          };
+          static float jarvis = 0;
+          const bool detecting = id(wake_word_detector).is_running();
+          if (detecting) {
+            jarvis = std::max(jarvis, Score::of(id(hey_jarvis_model)));
+          }
           uint32_t hash = 2166136261U;
           for (uint8_t value : x) {
             hash = (hash ^ value) * 16777619U;
@@ -169,7 +262,9 @@ microphone:
           if (now - last_log >= 1000 && sample_count > 0) {
             const double mean = static_cast<double>(sample_sum) / sample_count;
             const double variance = static_cast<double>(squared_sum) / sample_count - mean * mean;
-            ESP_LOGI("mic_level", "peak16=%ld rms_ac=%.1f repeated=%u/%u", static_cast<long>(peak), sqrt(std::max(0.0, variance)), repeated_buffers, buffers);
+            // heap: free internal RAM now / lowest since boot, in kB.
+            ESP_LOGI("mic_level", "peak16=%ld rms_ac=%.1f repeated=%u/%u wake=%s jarvis=%.2f heap=%u/%u", static_cast<long>(peak), sqrt(std::max(0.0, variance)), repeated_buffers, buffers, detecting ? "on" : "off", jarvis, (unsigned) (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), (unsigned) (heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024));
+            jarvis = 0;
             peak = 0;
             sample_sum = 0;
             squared_sum = 0;
@@ -191,11 +286,15 @@ micro_wake_word:
   models:
     - model: hey_jarvis
       id: hey_jarvis_model
-      # 0.85 missed "Hey Jarvis" said over music; clean speech scores 0.88-0.97.
-      probability_cutoff: 0.75
+      # Cutoffs were chosen at the 8 ms step (see on_boot). False triggers in 3 h of continuous Vietnamese
+      # speech: 3 at 0.75, 9 at 0.5, 11 at 0.35, 16 at 0.3; in 37 min recorded in this home: none. Real calls
+      # that were missed on 22/12 peaked at 0.45 to 0.48.
+      probability_cutoff: 0.35
   vad:
   on_wake_word_detected:
     - micro_wake_word.stop: {id: wake_word_detector}
+    - script.execute: pause_music
+    - lambda: id(called_at) = millis();
     # A previous run may still be waiting on Home Assistant; voice_assistant.start would be ignored.
     - if:
         condition: voice_assistant.is_running
@@ -210,12 +309,20 @@ micro_wake_word:
         state: ON
     # "Dạ, em nghe." is stored in the firmware and plays on the board speaker instantly.
     - lambda: id(own_sound_playing) = true;
-    - media_player.speaker.play_on_device_media_file:
-        media_file: wake_sound
-        announcement: true
+    - if:
+        condition:
+          lambda: return id(voice_my_duyen);
+        then:
+          - media_player.speaker.play_on_device_media_file:
+              media_file: wake_sound_my_duyen
+              announcement: true
+        else:
+          - media_player.speaker.play_on_device_media_file:
+              media_file: wake_sound
+              announcement: true
     # The board speaker sits next to the mic: opening the mic while "Dạ, em nghe" plays recorded it
     # together with the end of "...Jarvis" ("Nghe ông Travis" -> a music search). The clip is only
-    # ~0.5 s and starts instantly, so wait for it.
+    # 0.5 to 0.7 s and starts instantly, so wait for it.
     - wait_until:
         condition:
           media_player.is_announcing: board_player
@@ -249,6 +356,7 @@ voice_assistant:
     - lambda: |-
         id(answer_spoken) = false;
         id(music_requested) = false;
+        id(speech_detected) = false;
   # Status LED: blue = mic open, yellow = thinking, green = answering, red = error, off = idle.
   on_listening:
     - script.execute: {id: led, r: 0.0, g: 0.2, b: 1.0}
@@ -292,8 +400,17 @@ voice_assistant:
                     condition:
                       lambda: return (int32_t) (id(follow_up_deadline) - millis()) > 2000;
                     then:
-                      - voice_assistant.start:
-                          silence_detection: true
+                      # start is ignored until the previous run has let go of the microphone.
+                      - wait_until:
+                          condition:
+                            not: voice_assistant.is_running
+                          timeout: 2s
+                      - if:
+                          condition:
+                            lambda: return id(continuous_conversation);
+                          then:
+                            - voice_assistant.start:
+                                silence_detection: true
                     else:
                       - lambda: id(continuous_conversation) = false;
                       - script.stop: conversation_idle_timeout
@@ -301,13 +418,18 @@ voice_assistant:
         else:
           - switch.turn_off: listen_commands
   on_error:
-    - script.execute: led_error
-    - script.stop: continue_conversation
-    - script.stop: conversation_idle_timeout
-    - lambda: id(continuous_conversation) = false;
-    - lambda: id(speech_detected) = false;
-    - lambda: id(response_audio_pending) = false;
-    - switch.turn_off: listen_commands
+    # Home Assistant reports noise without words as an error. on_end follows and keeps listening.
+    - if:
+        condition:
+          lambda: return code != "stt-no-text-recognized";
+        then:
+          - script.execute: led_error
+          - script.stop: continue_conversation
+          - script.stop: conversation_idle_timeout
+          - lambda: id(continuous_conversation) = false;
+          - lambda: id(speech_detected) = false;
+          - lambda: id(response_audio_pending) = false;
+          - switch.turn_off: listen_commands
   on_client_connected:
     - delay: 2s
     - script.execute: start_wake_word
@@ -354,6 +476,99 @@ script:
             # The answer was "...đang tìm bài...": a song starts in a few seconds and an open mic would
             # transcribe the lyrics. Go back to wake word mode; "Hey Jarvis" interrupts the song.
             - script.execute: end_conversation
+
+  # The state left "announcing": an answer, a beep or somebody else's message has been played.
+  - id: announcement_done
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return id(announcing);
+          then:
+            - lambda: |-
+                id(announcing) = false;
+                id(own_sound_playing) = false;
+            - if:
+                condition:
+                  lambda: return id(external_announcement);
+                then:
+                  - lambda: id(external_announcement) = false;
+                  - if:
+                      condition:
+                        and:
+                          - lambda: return id(listen_after);
+                          - voice_assistant.connected
+                      then:
+                        - script.execute: follow_up
+                      else:
+                        - script.execute: resume_music
+                        - script.execute: start_wake_word
+
+  - id: expect_follow_up
+    mode: restart
+    then:
+      - lambda: id(listen_after) = true;
+      - delay: 60s   # the announcement never came
+      - lambda: if (!id(external_announcement)) id(listen_after) = false;
+
+  # A result has been read aloud: keep listening without another "Hey Jarvis". A paused song waits.
+  - id: follow_up
+    mode: restart
+    then:
+      - script.stop: expect_follow_up
+      - script.stop: resume_music
+      - lambda: |-
+          id(listen_after) = false;
+          id(continuous_conversation) = true;
+          id(speech_detected) = false;
+      - switch.template.publish:
+          id: listen_commands
+          state: ON
+      - wait_until:
+          condition:
+            not: voice_assistant.is_running
+          timeout: 3s
+      - delay: 200ms
+      - if:
+          condition:
+            lambda: return id(continuous_conversation);
+          then:
+            - script.execute: open_mic_with_beep
+
+  # A song on the board speaker pauses while somebody talks (the mic next to it would record it) ...
+  - id: pause_music
+    mode: restart
+    then:
+      - script.stop: resume_music
+      - if:
+          condition:
+            lambda: return id(music_active) && !id(music_paused);
+          then:
+            - lambda: id(music_paused) = true;
+            - media_player.pause: board_player
+
+  # ... and goes on afterwards, unless it was stopped ("dừng nhạc") or another song was asked for.
+  - id: resume_music
+    mode: restart
+    then:
+      - delay: 500ms
+      - wait_until:
+          condition:
+            not:
+              media_player.is_announcing: board_player
+          timeout: 90s
+      - if:
+          condition:
+            lambda: return id(music_paused) && !id(continuous_conversation) && !id(external_announcement);
+          then:
+            - lambda: id(music_paused) = false;
+            - if:
+                condition:
+                  lambda: return id(music_requested);
+                then:
+                  - media_player.stop: board_player
+                else:
+                  - media_player.play: board_player
 
   # A run once hung for minutes waiting for speech-to-text (HA never got Whisper's result). While a
   # run is open the wake word is off and "Nghe lệnh" is ignored, so give every run a hard limit.
@@ -470,6 +685,28 @@ script:
           then:
             - micro_wake_word.start: {id: wake_word_detector}
 
+# Safety net: a start() that arrives while the detector is still stopping is ignored (ESPHome < 2026.12),
+# which would leave the board deaf while Home Assistant shows the wake word as on.
+interval:
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            and:
+              - switch.is_on: wake_word_enabled
+              - switch.is_off: listen_commands
+              - voice_assistant.connected
+              - not:
+                  voice_assistant.is_running:
+              - not:
+                  micro_wake_word.is_running:
+              - lambda: return !id(external_announcement) && !id(continuous_conversation);
+          then:
+            - logger.log:
+                level: WARN
+                format: "Wake word detection was off while idle, starting it again"
+            - micro_wake_word.start: {id: wake_word_detector}
+
 # Onboard RGB LED of the ESP32-S3-DevKitC-1 (this board: GPIO48). Only one RMT TX channel is free, so
 # a second strip for GPIO38 (DevKitC v1.1) failed and logged "RMT TX timeout" on every colour change.
 light:
@@ -483,7 +720,27 @@ light:
 
 # BOOT button (GPIO0) on the DevKitC: press to start listening without saying "Hey Jarvis", press again
 # to stop. GPIO0 is a strapping pin, which only matters while the chip resets (do not hold it then).
+text_sensor:
+  - platform: homeassistant
+    id: assistant_pipeline
+    entity_id: select.esphome_assistant
+    internal: true
+    on_value:
+      - lambda: |-
+          if (x != "unavailable" && x != "unknown") id(voice_my_duyen) = x.find("Mỹ Duyên") != std::string::npos;
+
 binary_sensor:
+  # Announcements wait while this is on: one that came in the middle of a command used to swallow it.
+  - platform: template
+    name: "Đang nói chuyện"
+    icon: mdi:account-voice
+    lambda: |-
+      const bool just_called = id(continuous_conversation) && id(called_at) != 0 && millis() - id(called_at) < 8000;
+      // From the end of an answer until 4 s after the beep: time to start the next sentence.
+      const bool your_turn = id(continuous_conversation) &&
+          (id(continue_conversation).is_running() || id(open_mic_with_beep).is_running() ||
+           (int32_t) (id(follow_up_deadline) - millis()) > 26000);
+      return just_called || your_turn || (id(continuous_conversation) && id(speech_detected)) || id(response_audio_pending);
   - platform: gpio
     id: talk_button
     name: "Nút nghe lệnh"
@@ -519,9 +776,11 @@ switch:
           then:
             # Same continuous conversation as after the wake word: no need to say "Hey Jarvis".
             - micro_wake_word.stop: {id: wake_word_detector}
+            - script.execute: pause_music
             - lambda: |-
                 id(continuous_conversation) = true;
                 id(speech_detected) = false;
+                id(called_at) = millis();
             - script.execute: open_mic_with_beep
           else:
             - switch.turn_off: listen_commands
@@ -531,11 +790,14 @@ switch:
       - lambda: id(continuous_conversation) = false;
       - lambda: id(speech_detected) = false;
       - voice_assistant.stop:
+      - script.execute: resume_music
       # Re-arm the wake word right away: after stop() the assistant waits ~5 s for Home Assistant
       # to close the pipeline (AWAITING_RESPONSE), but the mic is already free.
       - if:
           condition:
-            switch.is_on: wake_word_enabled
+            and:
+              - switch.is_on: wake_word_enabled
+              - voice_assistant.connected
           then:
             - micro_wake_word.start: {id: wake_word_detector}
 

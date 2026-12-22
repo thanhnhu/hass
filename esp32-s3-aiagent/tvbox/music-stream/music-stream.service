@@ -7,7 +7,11 @@ Wants=network-online.target
 ExecStart=/usr/bin/python3 /opt/music-stream/music_stream.py
 Restart=always
 RestartSec=5
+# DynamicUser gives the sandbox. The account itself must be a real one (useradd --system music-stream):
+# D-Bus refuses accounts that exist only while the service runs, and then /speaker cannot ask BlueZ
+# whether the Bluetooth speaker is connected.
 DynamicUser=yes
+User=music-stream
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 
 [Install]

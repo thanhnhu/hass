@@ -2,7 +2,7 @@
 
 Thay firmware Tuya trên S06 (**CB3S / BK7231N**) bằng ESPHome, chỉ làm **proxy IR** giống `esp-12f/esp-12f.init.yaml`:
 `infrared.esphome_s06_ir_ir_transmitter` và `infrared.esphome_s06_ir_ir_receiver`.
-Điều hoà và quạt đều thêm bằng integration **AR Smart IR** (controller `Infrared`), không có mã hay service riêng trong firmware.
+Thiết bị (quạt, TV phòng khách) thêm bằng integration **Smart IR Hub**, không có mã hay service riêng trong firmware.
 
 Thư mục [`../tuya-s06-ir/`](../tuya-s06-ir/) (integration `tuya_ir` + `local_key`) giữ nguyên, không dùng nữa sau khi chuyển.
 
@@ -38,13 +38,12 @@ Từ lần sau cập nhật OTA từ oracle: `~/esphome-venv/bin/esphome run tuy
 ## Sau khi nạp (phía Home Assistant)
 
 - Thêm thiết bị ESPHome `esphome-s06-ir`.
-- Thêm điều hoà / quạt bằng AR Smart IR, controller `Infrared`, entity `infrared.esphome_s06_ir_ir_transmitter`.
-- Script `ir_gui_ma` trong `tuya-s06-ir/ha-package-tuya-ir.yaml` còn gọi `tuya_ir.send_code` cho quạt: đổi sang entity AR Smart IR mới rồi mới gỡ `tuya_ir`.
+- Thêm quạt / TV bằng Smart IR Hub, chọn bộ phát `infrared.esphome_s06_ir_ir_transmitter`.
 
 ## Mã remote quạt Asia
 
 Các mã IR học từ remote quạt Asia (2026-12-17) nằm trong [asia-fan-codes.json](asia-fan-codes.json): 4 mã
 (Pronto + raw µs). Tên nút chỉ là suy ra từ thứ tự bấm (đầu = bật, cuối = tắt), chưa phát thử vào quạt.
 Remote có 6 nút: bắt được nút 1, 2, 3 và 6 (mã 1 đến 4); **nút 4 và 5 không phát ra tín hiệu nào mắt thu thấy** (đã thử 2 lượt trên cả S06 và hub). Cần kiểm tra bằng camera điện thoại xem hai nút này có phát IR không. Cách dùng sau này: tạo codeset
-AR Smart IR (`ar_smart_ir_import/fan/`, `commandsEncoding: Pronto`, controller `Infrared`) hoặc thêm `button`
+cho Smart IR Hub (theo mẫu `codes/fan/9001.json`) hoặc thêm `button`
 phát raw vào firmware S06.

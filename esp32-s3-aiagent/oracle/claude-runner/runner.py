@@ -23,9 +23,9 @@ TASK_TIMEOUT = int(os.environ.get("TASK_TIMEOUT", "1200"))
 RESUME_WINDOW = int(os.environ.get("RESUME_WINDOW", "1800"))
 HA_URL = os.environ.get("HA_URL", "").rstrip("/")
 HA_TOKEN = os.environ.get("HA_TOKEN", "")
-# The ESP32 has no speaker of its own; replies play on the TV box speaker like the firmware does.
-TTS_ENTITY = os.environ.get("TTS_ENTITY", "tts.piper")
-SPEAKER_ENTITY = os.environ.get("SPEAKER_ENTITY", "media_player.tvbox_bluetooth")
+# voice-router reads results aloud: it knows the current voice, waits until nobody is speaking and opens the mic
+# afterwards. Its /announce accepts the same shared token.
+ROUTER_URL = os.environ.get("ROUTER_URL", "http://100.92.183.123:8787").rstrip("/")
 NOTIFY_SERVICE = os.environ.get("NOTIFY_SERVICE", "mobile_app_sm_a556e")
 # Tasks sent from Telegram are answered in that chat instead of on the speaker.
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -53,7 +53,14 @@ _lock = threading.Lock()
 _state = {"running": None, "process": None, "session_id": None, "finished_at": 0, "last": None,
           # False after Claude Code answered "Not logged in"; the router then stops delegating to it.
           "logged_in": True}
-NOT_LOGGED_IN_RE = re.compile(r"not logged in|please run /login|invalid api key|oauth token has expired", re.IGNORECASE)
+# The wording changes between Claude Code versions: "Not logged in · Please run /login", later "Failed to
+# authenticate: this login reached its time limit ... Run `claude auth login`".
+NOT_LOGGED_IN_RE = re.compile(
+    r"not logged in|please run /login|failed to authenticate|claude auth login|claude setup-token|invalid api key"
+    r"|oauth token has expired", re.IGNORECASE)
+LOGGED_OUT_SPEECH = ("Claude trên máy chủ đã hết hạn đăng nhập nên em chưa làm được việc này, "
+                     "anh đăng nhập lại Claude giúp em nhé.")
+VIETNAMESE_RE = re.compile(r"[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]", re.IGNORECASE)
 
 
 def log(msg):
@@ -75,12 +82,43 @@ def ha_call(domain, service, data):
         return False
 
 
+def announce(text):
+    """True when the board reads it aloud."""
+    request = urllib.request.Request(
+        f"{ROUTER_URL}/announce", data=json.dumps({"text": text, "listen": True}).encode(), method="POST",
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(request, timeout=120).read()  # may wait for a conversation to finish
+        return True
+    except Exception as error:
+        log(f"announcement failed: {type(error).__name__}: {error}")
+        return False
+
+
 def spoken_summary(result):
     match = re.search(r"TÓM TẮT:\s*(.+)", result or "", flags=re.IGNORECASE | re.DOTALL)
     text = match.group(1) if match else (result or "")
     text = re.sub(r"[*_#`>|]+", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:600] or "Claude Code đã xong nhưng không có kết quả."
+
+
+def sounds_foreign(text):
+    """True for a sentence that is not Vietnamese. The Vietnamese voice turns it into gibberish: an English
+    login error read aloud was taken for Thai."""
+    words = text.split()
+    return len(words) >= 5 and sum(bool(VIETNAMESE_RE.search(word)) for word in words) < len(words) / 5
+
+
+def speech_for(ok, result):
+    """(sentence to read aloud, True when the full text should go to Telegram because it cannot be read)."""
+    if not ok and NOT_LOGGED_IN_RE.search(result or ""):
+        return LOGGED_OUT_SPEECH, False
+    summary = spoken_summary(result)
+    if sounds_foreign(summary):
+        return ("Claude đã làm xong, nhưng kết quả không phải tiếng Việt nên em gửi qua Telegram." if ok else
+                "Claude gặp lỗi nên chưa làm xong, em gửi chi tiết qua Telegram."), True
+    return f"Claude báo: {summary}" if ok else f"Claude báo: Claude Code gặp lỗi: {summary}", False
 
 
 def telegram_send(chat_id, text):
@@ -103,18 +141,19 @@ def telegram_send(chat_id, text):
 
 def report(task, ok, result, telegram_chat_id=None):
     """Asked by voice: read the summary aloud on the board speaker (Telegram, then a Home Assistant phone
-    notification, only if the speaker cannot be reached). Asked in Telegram: answer in that chat."""
+    notification, only if it cannot be read aloud). Asked in Telegram: answer in that chat."""
     prefix = "✅ Claude Code xong" if ok else "❌ Claude Code gặp lỗi"
     message = prefix + ": " + task[:80] + chr(10) * 2 + (result or spoken_summary(result))
     if telegram_chat_id:
         if not telegram_send(telegram_chat_id, message):
             ha_call("notify", NOTIFY_SERVICE, {"title": f"Claude Code: {task[:60]}", "message": message[:3000]})
         return
-    summary = spoken_summary(result) if ok else f"Claude Code gặp lỗi: {spoken_summary(result)}"
-    if ha_call("tts", "speak", {"entity_id": TTS_ENTITY, "media_player_entity_id": SPEAKER_ENTITY,
-                                "message": f"Claude báo: {summary}", "cache": False}):
+    speech, unreadable = speech_for(ok, result)
+    spoken = announce(speech)
+    if spoken and not unreadable:
         return
-    log("speaker unavailable, sending the result to Telegram instead")
+    if not spoken:
+        log("speaker unavailable, sending the result to Telegram instead")
     if not telegram_send(TELEGRAM_NOTIFY_CHAT, message):
         ha_call("notify", NOTIFY_SERVICE, {"title": f"Claude Code: {task[:60]}", "message": message[:3000]})
 
@@ -203,9 +242,30 @@ def status():
         elif not _state["logged_in"] and credentials_changed_since_failure():
             _state["logged_in"] = True  # someone logged in again; try Claude Code once more
         payload = {"last": _state["last"], "logged_in": _state["logged_in"]}
+        if _state["last"]:
+            payload["last_age"] = round(time.time() - _state["finished_at"])
         if running:
             payload["running"] = {"task": running["task"], "seconds": round(time.time() - running["started"])}
         return payload
+
+
+def check_login():
+    """Ask Claude Code itself at startup, so that the first voice request after a restart is not promised a
+    result it cannot get. A long-lived token in the environment is trusted as it is."""
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return
+    try:
+        env = {key: os.environ[key] for key in CHILD_ENV_KEYS if key in os.environ}
+        output = subprocess.run([CLAUDE_BIN, "auth", "status"], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=30).stdout
+        logged_out = json.loads(output).get("loggedIn") is False
+    except Exception as error:
+        log(f"login check skipped: {type(error).__name__}")
+        return
+    if logged_out:
+        with _lock:
+            _state.update(logged_in=False, auth_failed_at=time.time())
+        log("Claude Code is logged out: run `claude setup-token` (or /login) as ubuntu")
 
 
 def cancel():
@@ -267,4 +327,5 @@ if __name__ == "__main__":
         raise SystemExit("RUNNER_TOKEN is required")
     os.makedirs(WORKDIR, exist_ok=True)
     log(f"claude runner on {BIND}:{PORT}, workdir {WORKDIR}")
+    threading.Thread(target=check_login, daemon=True).start()
     ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()

@@ -1,6 +1,6 @@
 # Tuya IR S06 (module CB3S, chip BK7231N) chạy ESPHome, chỉ làm proxy IR giống esp-12f.init.yaml.
 # Có thêm đèn bật/tắt được (P8) và nút bấm (P6).
-# Quạt / điều hoà đều đưa vào qua AR Smart IR (controller "Infrared"), không có service tuỳ biến ở đây.
+# Quạt / điều hoà đều đưa vào qua integration Smart IR Hub, không có service tuỳ biến ở đây.
 #
 # Pin lấy từ chính bản backup firmware Tuya của máy này
 # (D:\Softwares\Why\HASS\Tuya S06\Backup\Template-GPIO description.txt):

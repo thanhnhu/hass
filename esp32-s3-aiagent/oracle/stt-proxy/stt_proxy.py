@@ -5,10 +5,12 @@ Wyoming protocol as wyoming-faster-whisper, so HA can use it as its STT engine. 
 which hears Vietnamese far better than Whisper `small` and rarely invents "subscribe"-style sentences from
 noise. If Gemini fails, is slow, or is out of quota, the same audio goes to the local Whisper server.
 """
+import array
 import asyncio
 import base64
 import io
 import json
+import math
 import os
 import time
 import urllib.error
@@ -30,11 +32,16 @@ WHISPER_TIMEOUT = float(os.environ.get("WHISPER_TIMEOUT", "15"))
 # Sent instead of an empty transcript when every engine failed, so the router can say "nói lại giúp em"
 # instead of the assistant going silent (an empty transcript means "nobody spoke").
 STT_ERROR_TEXT = "[stt-error]"
+# Naming the smart speaker and asking for an empty answer made Gemini turn noise into commands ("Bật tivi", "Tắt điều hòa").
+NO_SPEECH = "[không có lời nói]"
 PROMPT = (
-    "Chép lại chính xác lời nói tiếng Việt trong đoạn ghi âm từ loa thông minh trong nhà. "
-    "Chỉ trả về đúng câu đã nói, không thêm giải thích. Nếu không có lời nói rõ ràng (chỉ có tiếng ồn, "
-    "nhạc hoặc im lặng) thì trả về chuỗi rỗng."
+    "Chép lại nguyên văn lời nói tiếng Việt trong đoạn âm thanh. Chỉ trả về đúng những từ nghe được, không đoán thêm, "
+    "không giải thích. Nếu không có giọng người nói (chỉ có tiếng ồn, tiếng bíp, nhạc hoặc im lặng) thì trả về đúng: "
+    + NO_SPEECH
 )
+# The first half second holds the board's own beep. The quietest real command so far peaked at 620.
+SKIP_START = 0.5
+MIN_LEVEL = float(os.environ.get("STT_MIN_LEVEL", "250"))
 INFO = {
     "asr": [{
         "name": "gemini-stt-proxy", "description": "Gemini speech-to-text with Whisper fallback",
@@ -98,7 +105,19 @@ def gemini_transcribe(wav_bytes, model=None):
     with urllib.request.urlopen(request, timeout=GEMINI_TIMEOUT) as response:
         result = json.loads(response.read())
     parts = (result.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
-    return " ".join(part.get("text", "") for part in parts).strip().strip('"“”')
+    text = " ".join(part.get("text", "") for part in parts).strip().strip('"“”')
+    return "" if text.startswith(NO_SPEECH[:10]) else text
+
+
+def loudest(pcm, audio_format):
+    """Loudest 100 ms (RMS) after the beep; 0 for a recording that ends before that."""
+    if audio_format["width"] != 2:
+        return float("inf")
+    samples = array.array("h", pcm[:len(pcm) // 2 * 2])
+    rate = audio_format["rate"] * audio_format["channels"]
+    step = rate // 10
+    return max((math.sqrt(sum(x * x for x in samples[i:i + step]) / step)
+                for i in range(int(SKIP_START * rate), len(samples) - step + 1, step)), default=0)
 
 
 async def whisper_transcribe(pcm, audio_format, language):
@@ -124,6 +143,10 @@ async def transcribe(pcm, audio_format, language):
     global _gemini_paused_until
     started = time.time()
     seconds = len(pcm) / max(1, audio_format["rate"] * audio_format["width"] * audio_format["channels"])
+    level = loudest(pcm, audio_format)
+    if level < MIN_LEVEL:
+        log(f"{seconds:.1f}s audio without speech (level {level:.0f})")
+        return ""
     # Whisper runs in parallel so a slow or failing Gemini call does not add Whisper's time on top.
     whisper_task = asyncio.create_task(whisper_transcribe(pcm, audio_format, language))
     if GEMINI_KEY and time.time() >= _gemini_paused_until:

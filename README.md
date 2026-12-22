@@ -3,18 +3,18 @@
 Điều khiển điều hoà Samsung và quạt bằng hồng ngoại **local trong LAN**, cộng thêm trợ lý giọng
 nói tiếng Việt (micro ESP32-S3 → Home Assistant Assist → voice-router, kèm Claude Code bằng giọng nói).
 
-Hạ tầng hiện tại: Home Assistant trên TV Box `192.168.2.18`; Whisper, Piper, voice-router và
+Hạ tầng hiện tại: Home Assistant trên TV Box `192.168.2.18`; Whisper, Piper, VieNeu-TTS, voice-router và
 claude-runner trên Oracle (`100.92.183.123`); TV Box phát âm thanh Bluetooth và chạy music-stream.
 Firmware ESPHome build trên VPS Oracle (`ssh oracle`), không build trên Windows/WSL: xem [CLAUDE.md](CLAUDE.md).
 
 | Thư mục | Phần cứng | Hostname / IP | Vai trò hiện tại |
 |---|---|---|---|
 | `esp-12f/` | ESP-12F (ESP8266) | `esphome-hub-ir` / `192.168.2.4` | **Hub IR đang dùng**: phát/thu IR + cảm biến HDC1080 |
-| [`esp32-s3-aiagent/`](esp32-s3-aiagent/README.md) | ESP32-S3 + micro INMP441 | `esphome-esp32-s3` / `192.168.2.12` (DHCP) | **Đang chạy trên board**: wake word + micro cho Assist |
-| `esp32-s3/` | ESP32-S3 + module IR | `esphome-esp32-s3` / `192.168.2.12` (DHCP) | Firmware IR **thử nghiệm** trên board ESP32-S3 (luân phiên với aiagent) |
+| [`esp32-s3-aiagent/`](esp32-s3-aiagent/README.md) | ESP32-S3 + micro INMP441 | `esphome-esp32-s3` / `192.168.2.13` (DHCP) | **Đang chạy trên board**: wake word + micro cho Assist |
+| `esp32-s3/` | ESP32-S3 + module IR | `esphome-esp32-s3` / `192.168.2.13` (DHCP) | Firmware IR **thử nghiệm** trên board ESP32-S3 (luân phiên với aiagent) |
 | `tuya-s06-ir/` | Tuya Smart IR S06 (firmware Tuya cũ) | — | **Đã ngừng dùng** (gỡ khỏi HA 2026-12-17), giữ lại để tham khảo |
-| [`ar-smart-ir/`](ar-smart-ir/ha-package-dieuhoa.yaml) | — (cấu hình HA) | `climate.smartir_climate_1408` | Package HA điều hoà: helper, script, đồng bộ hai chiều với climate, tự tắt 8h sáng |
-| [`tuya-s06-ir-esphome/`](tuya-s06-ir-esphome/README.md) | Tuya IR S06 (CB3S / BK7231N) | `esphome-s06-ir` | Firmware ESPHome proxy IR (thay thế `tuya-s06-ir/`), chưa nạp |
+| [`ar-smart-ir/`](ar-smart-ir/ha-package-dieuhoa.yaml) | — (cấu hình HA) | `climate.dieu_hoa_samsung` | Package HA điều hoà: helper, script, đồng bộ hai chiều với climate, tự tắt 8h sáng |
+| [`tuya-s06-ir-esphome/`](tuya-s06-ir-esphome/README.md) | Tuya IR S06 (CB3S / BK7231N) | `esphome-s06-ir` | Firmware ESPHome proxy IR (thay thế `tuya-s06-ir/`), **đang chạy**: phát IR cho quạt và TV phòng khách |
 
 > `esp32-s3` và `esp32-s3-aiagent` dùng chung một board và hostname — chỉ nạp một trong hai.
 
@@ -23,14 +23,14 @@ file này đã được `.gitignore`, không commit.
 
 ### Build / nạp firmware
 
-> Các lệnh dưới là cách WSL cũ (đã bỏ). Chạy cùng lệnh `esphome` trên oracle, đổi đường dẫn cho khớp nơi để source ở đó.
-
 ```bash
-# Thay <dir>/<file>.yaml bằng esp-12f/esp-12f.init.yaml, esp32-s3-aiagent/aiagent.yaml, ...
-wsl -d Debian -e /home/admin/esphome_v2/bin/esphome config  /mnt/d/Working/Projects/hass/<dir>/<file>.yaml
-wsl -d Debian -e /home/admin/esphome_v2/bin/esphome run     /mnt/d/Working/Projects/hass/<dir>/<file>.yaml --device <IP> --no-logs
-wsl -d Debian -e /home/admin/esphome_v2/bin/esphome logs    /mnt/d/Working/Projects/hass/<dir>/<file>.yaml --device <IP>
+# Chạy trên oracle, trong thư mục đã đồng bộ source (kèm secrets.yaml):
+~/esphome-venv/bin/esphome config <file>.yaml
+~/esphome-venv/bin/esphome run    <file>.yaml --device <IP> --no-logs
+~/esphome-venv/bin/esphome logs   <file>.yaml --device <IP>
 ```
+
+Riêng `esp32-s3-aiagent` dùng `~/esphome-2026.9.1-venv`, xem README của thư mục đó.
 
 `run` = validate + compile + nạp OTA. Lần đầu (firmware chưa có `ota:`) phải nạp dây
 `.esphome/build/<name>/build/firmware.factory.bin` qua https://web.esphome.io.
@@ -42,7 +42,7 @@ wsl -d Debian -e /home/admin/esphome_v2/bin/esphome logs    /mnt/d/Working/Proje
 **Tài liệu đầy đủ: [esp32-s3-aiagent/README.md](esp32-s3-aiagent/README.md)**
 
 ```
-ESP32-S3 ──► HA Assist (STT: Gemini qua stt-proxy, Whisper dự phòng; TTS: Piper trên Oracle) ──► voice-router (Oracle :8787)
+ESP32-S3 ──► HA Assist (STT: Gemini qua stt-proxy, Whisper dự phòng; TTS: VieNeu hoặc Piper trên Oracle) ──► voice-router (Oracle, Wyoming :10310)
                                                            ├─ "Jarvis ơi, ..." ──► Claude Code (chạy nền, đọc kết quả ra loa; hỏi từ Telegram thì trả lời trong Telegram)
 Telegram @kevin_openclaw_telegram_bot ──────────────────► voice-router (cùng "bộ não", trả lời bằng tin nhắn)
                                                            ├─ lệnh nhanh / giá vàng / nhạc
@@ -57,13 +57,13 @@ OpenClaw và Ollama trên Oracle đã được disable (không xoá); cách roll
 
 - ESP8266, phát IR ở **GPIO13**, thu IR ở **GPIO12**, cảm biến HDC1080 (I2C SDA=GPIO2, SCL=GPIO0).
 - **Đang chạy `esp-12f.init.yaml`**: chỉ expose proxy IR (`infrared.esphome_hub_ir_ir_transmitter` / `_receiver`)
-  và cảm biến. Điều hoà Samsung do integration **AR Smart IR** điều khiển qua proxy này (`climate.smartir_climate_1408`).
+  và cảm biến. Điều hoà Samsung do integration **Smart IR Hub** điều khiển qua proxy này (`climate.dieu_hoa_samsung`).
 - `esp-12f.yaml` là firmware custom cũ (climate raw + service `send_ir_code`), không còn dùng.
 - Web server tắt để tiết kiệm RAM ESP8266.
 - Package [`ar-smart-ir/ha-package-dieuhoa.yaml`](ar-smart-ir/ha-package-dieuhoa.yaml) (chép vào `/config/packages/dieuhoa.yaml`):
   dashboard Remote AirC và giọng nói dùng các helper/script `dieuhoa_*` trong đó. Helper đồng bộ hai chiều với
-  `climate.smartir_climate_1408` (AR Smart IR, phát qua hub). Automation `Điều hoà - Tự tắt lúc 8h sáng` chạy mỗi ngày.
-- Quạt chưa có điều khiển trong HA (đã gỡ cùng Tuya S06 cũ): sẽ thêm lại bằng AR Smart IR.
+  `climate.dieu_hoa_samsung` (Smart IR Hub, phát qua hub). Automation `Điều hoà - Tự tắt lúc 8h sáng` chạy mỗi ngày.
+- Quạt phòng khách (`fan.quat_phong_khach`) cũng do Smart IR Hub điều khiển, phát qua S06.
 - "Bật" khi HA đã tưởng là bật (hoặc "Tắt" khi đã tưởng là tắt) vẫn gửi lại mã, để sửa trạng thái lệch.
 
 ---
@@ -96,7 +96,7 @@ esp32-s3/
   - Khi kích mức LOW, chân `VCC` của module nên cắm vào **3.3V** của ESP32 (thay vì 5V) để mức HIGH từ GPIO ngắt hoàn toàn transistor.
   - Nếu module dùng transistor NPN (`J3Y` / `S8050`), đổi lại `inverted: false` và cắm `VCC` vào 5V.
   - *Mẹo test nhanh:* Rút dây `DAT`, chạm vào `GND` (nếu đèn báo sáng $\rightarrow$ kích LOW) hoặc `VCC` (nếu đèn sáng $\rightarrow$ kích HIGH).
-- **Web Server**: firmware này bật `web_server: port: 80` — truy cập `http://192.168.2.12` khi board đang chạy firmware IR.
+- **Web Server**: firmware này bật `web_server: port: 80` — truy cập `http://<IP của board>` khi board đang chạy firmware IR.
 
 ### Tích hợp Home Assistant (khi nạp firmware này)
 1. Expose thực thể climate "Điều Hoà Samsung" (Cool, Dry, Fan only, Auto, 18–30°C) và service

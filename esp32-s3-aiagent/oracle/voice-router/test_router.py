@@ -1,17 +1,25 @@
 import io
 import json
+import socket
+import threading
 import unittest
 import urllib.error
 from unittest.mock import Mock, patch
 
 import router
 
+ORIGINAL_VOICE, ORIGINAL_WAIT = router.announcement_voice, router.wait_until_quiet
 DEVICES = {
     'script.dieuhoa_giam_nhiet': {'names': 'Điều hoà - Giảm nhiệt độ', 'area': 'Bedroom', 'state': 'off'},
     'light.den_ngu': {'names': 'Đèn ngủ', 'area': 'Bedroom', 'state': 'on'},
     'sensor.temp': {'names': 'Nhiệt độ phòng', 'area': 'Bedroom', 'state': '28 °C'},
     'script.dieuhoa_26c': {'names': 'Điều hoà - 26°C', 'area': '', 'state': 'unavailable'},
 }
+VOICE = {'entity_id': 'tts.piper', 'language': 'vi_VN', 'options': {'voice': 'vi_VN-vais1000-medium'}}
+PIPELINES = [
+    {'id': 'a', 'name': 'Trợ lý', 'tts_engine': 'tts.piper', 'tts_language': 'vi_VN', 'tts_voice': 'vi_VN-vais1000-medium'},
+    {'id': 'b', 'name': 'Trợ lý (Mỹ Duyên)', 'tts_engine': 'tts.vieneu', 'tts_language': 'vi', 'tts_voice': 'my-duyen'},
+]
 GEMINI = ('gemini', 'g-lite', 'https://gemini', 'k1')
 FREE = ('openrouter', 'free-a', 'https://openrouter', 'k2')
 
@@ -34,6 +42,8 @@ class RouterTests(unittest.TestCase):
             patch.object(router, 'provider_chain', return_value=[GEMINI, FREE]),
             patch.object(router, 'home_devices', return_value=dict(DEVICES)),
             patch.object(router, 'claude_available', return_value=True),
+            patch.object(router, 'announcement_voice', return_value=dict(VOICE)),
+            patch.object(router, 'wait_until_quiet'),
         ]
         for item in patches:
             item.start()
@@ -41,6 +51,77 @@ class RouterTests(unittest.TestCase):
 
     def run_request(self, text):
         return router.answer([{'role': 'user', 'content': text}])
+
+    # --- voice, announcements, Claude's results, Wyoming
+
+    def test_voice_can_be_switched_by_name_back_and_toggled(self):
+        for text, current, expected in (('Đổi sang giọng Mỹ Duyên đi.', 'preferred', 'Trợ lý (Mỹ Duyên)'),
+                                        ('Chuyển về giọng cũ', 'Trợ lý (Mỹ Duyên)', 'Trợ lý'),
+                                        ('Đổi giọng', 'Trợ lý (Mỹ Duyên)', 'Trợ lý'), ('Đổi giọng nói', 'preferred', 'Trợ lý (Mỹ Duyên)')):
+            with patch.object(router, 'pipelines', return_value=(PIPELINES, 'a')), \
+                    patch.object(router, 'ha_state', return_value=current), patch.object(router, 'ha_call') as service:
+                self.assertIn('từ câu sau', self.run_request(text))
+            self.assertEqual(service.call_args.args[2]['option'], expected, text)
+        for text in ('giọng ai đọc vậy', 'mở bài giọng ca dĩ vãng', 'đổi giọng hát là gì'):
+            self.assertIsNone(router.VOICE_SWITCH_RE.match(text), text)
+
+    def test_announcement_uses_the_voice_of_the_boards_pipeline(self):
+        lookup = ORIGINAL_VOICE
+        with patch.object(router, 'pipelines', return_value=(PIPELINES, 'a')):
+            with patch.object(router, 'ha_state', return_value='Trợ lý (Mỹ Duyên)'):
+                self.assertEqual(lookup(), {'entity_id': 'tts.vieneu', 'language': 'vi', 'options': {'voice': 'my-duyen'}})
+            with patch.object(router, 'ha_state', return_value='preferred'):
+                self.assertEqual(lookup(), VOICE)
+        with patch.object(router, 'pipelines', side_effect=OSError):
+            self.assertEqual(lookup(), VOICE)
+
+    def test_announcement_waits_for_the_speaker_and_then_asks_to_listen(self):
+        with patch.object(router, 'ha_state', side_effect=['on', 'on', 'off']) as state, patch.object(router.time, 'sleep'):
+            ORIGINAL_WAIT()
+            self.assertEqual(state.call_count, 3)
+        with patch.object(router, 'ha_state', side_effect=OSError):
+            ORIGINAL_WAIT()  # unknown: announce anyway
+        with patch.object(router, 'ha_call') as service:
+            router.announce('Claude báo: xong.', listen=True)
+        self.assertEqual([call.args[0] for call in service.call_args_list], ['esphome', 'tts'])
+        with patch.object(router, 'ha_call', side_effect=[OSError, None]) as service:
+            router.announce('Claude báo: xong.', listen=True)  # older firmware: still read aloud
+        self.assertEqual(service.call_count, 2)
+
+    def test_model_knows_what_claude_reported(self):
+        last = {'task': 'giá vé', 'ok': True, 'result': 'Rẻ nhất 26/12', 'summary': 'Rẻ nhất ngày 26.'}
+        with patch.object(router, 'RUNNER_TOKEN', 't'), patch.object(router, 'runner', return_value={'last': last, 'last_age': 90}), \
+                patch.object(router, 'chat', return_value={'content': 'Dạ, ngày 26 ạ.'}) as chat:
+            self.run_request('Vậy ngày nào rẻ nhất?')
+        self.assertIn('Rẻ nhất ngày 26.', chat.call_args.args[1][0]['content'])
+        with patch.object(router, 'RUNNER_TOKEN', 't'), patch.object(router, 'runner', return_value={'last': last, 'last_age': 9999}):
+            self.assertNotIn('Rẻ nhất', router.claude_context())
+        with patch.object(router, 'RUNNER_TOKEN', 't'), patch.object(router, 'runner', side_effect=OSError):
+            self.assertIn('không báo', router.claude_context())
+
+    def test_wyoming_agent_keeps_the_history_per_conversation(self):
+        seen = []
+        def fake(messages, source='voice', telegram_chat_id=None):
+            seen.append([m['content'] for m in messages])
+            return '' if messages[-1]['content'] == 'ồn' else 'trả lời ' + messages[-1]['content']
+        server = router.WyomingServer(('127.0.0.1', 0), router.WyomingHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        def ask(kind, data):
+            with socket.create_connection(server.server_address, 5) as sock, sock.makefile('rwb') as stream:
+                body = json.dumps(data).encode()
+                stream.write(json.dumps({'type': kind, 'data_length': len(body)}).encode() + b'\n' + body)
+                stream.flush()
+                header = json.loads(stream.readline())
+                return header['type'], json.loads(stream.read(header['data_length']))
+        with patch.object(router, 'answer', side_effect=fake):
+            self.assertEqual(ask('describe', {})[1]['handle'][0]['name'], 'voice-router')
+            self.assertEqual(ask('transcript', {'text': 'một', 'context': {'conversation_id': 'x'}}), ('handled', {'text': 'trả lời một'}))
+            ask('transcript', {'text': 'ồn', 'context': {'conversation_id': 'x'}})
+            ask('transcript', {'text': 'hai', 'context': {'conversation_id': 'x'}})
+            ask('transcript', {'text': 'ba', 'context': {'conversation_id': 'y'}})
+        server.shutdown()
+        server.server_close()
+        self.assertEqual(seen, [['một'], ['một', 'trả lời một', 'ồn'], ['một', 'trả lời một', 'hai'], ['ba']])
 
     # --- fast paths kept from the previous router
 
@@ -197,6 +278,8 @@ class RouterTests(unittest.TestCase):
             play.assert_not_called()
             self.assertEqual(service.call_args.args[:2], ('tts', 'speak'))
             self.assertIn('không tìm được bài hẹn hò', service.call_args.args[2]['message'])
+            # Piper's default voice reads Vietnamese without tones.
+            self.assertEqual(service.call_args.args[2]['options'], {'voice': 'vi_VN-vais1000-medium'})
 
     def test_stream_url_carries_two_fallback_sources(self):
         self.assertEqual(router.stream_url(['aaaaaa1', 'bbbbbb2', 'cccccc3', 'dddddd4']),
@@ -209,6 +292,57 @@ class RouterTests(unittest.TestCase):
                 patch.object(router, 'http_json', side_effect=states), patch.object(router, 'ha_headers', return_value={}):
             router.watch_music('hẹn hò', generation)
         return [call.args[:2] for call in service.call_args_list]
+
+    def start_song(self, speaker):
+        """Service calls made when a song starts, with music-stream answering `speaker` to /speaker."""
+        answer = {'side_effect': speaker} if isinstance(speaker, Exception) else {'return_value': speaker}
+        with patch.object(router, 'http_json', **answer), patch.object(router, 'ha_call') as service, \
+                patch.object(router.threading, 'Thread') as thread, patch.object(router.threading, 'Timer') as timer:
+            router.play_later(['aaaaaa1', 'bbbbbb2'], 0, 'hẹn hò')
+            timer.call_args.args[1]()
+        return service.call_args_list, thread.call_args.kwargs['args']
+
+    def test_song_plays_on_the_bluetooth_speaker_when_it_is_connected(self):
+        # ... and also when the TV box cannot tell (old music-stream, timeout): that is how it always worked.
+        for speaker in ({'connected': True}, {'connected': None}, {}, TimeoutError()):
+            calls, watched = self.start_song(speaker)
+            self.assertEqual(calls[-1].args[1], 'play_media')
+            self.assertEqual(calls[-1].args[2]['entity_id'], router.HA_MEDIA_PLAYER)
+            self.assertEqual(watched[2], router.HA_MEDIA_PLAYER)
+
+    def test_song_plays_on_the_board_while_the_bluetooth_speaker_is_off(self):
+        calls, watched = self.start_song({'connected': False})
+        self.assertEqual([call.args[1] for call in calls], ['media_stop', 'play_media'])
+        self.assertEqual(calls[0].args[2]['entity_id'], router.HA_MEDIA_PLAYER)
+        self.assertEqual(calls[1].args[2]['entity_id'], router.HA_VOICE_PLAYER)
+        self.assertNotIn('announce', calls[1].args[2])  # an announcement would mute the wake word for the whole song
+        self.assertEqual(watched[2:], (router.HA_VOICE_PLAYER, 'aaaaaa1'))
+
+    def test_reply_says_when_the_board_is_used(self):
+        with patch.object(router.threading, 'Thread'):
+            with patch.object(router, 'http_json', return_value={'connected': False}):
+                reply = router.music_answer('hẹn hò')
+                tool = router.run_tool('play_music', {'query': 'hẹn hò'}, DEVICES, [])
+            with patch.object(router, 'http_json', return_value={'connected': True}):
+                self.assertEqual(router.music_answer('hẹn hò'), 'Đang tìm bài hẹn hò trên YouTube.')
+                self.assertNotIn('Bluetooth', router.run_tool('play_music', {'query': 'hẹn hò'}, DEVICES, [])['message'])
+        self.assertIn('tìm bài', reply)  # the firmware needs it
+        self.assertIn(router.MUSIC_ON_BOARD_NOTE, reply)
+        self.assertIn(router.MUSIC_ON_BOARD_NOTE, tool['message'])
+
+    def test_stop_reaches_both_speakers(self):
+        with patch.object(router, 'ha_call') as service:
+            router.music_stop_answer()
+        self.assertEqual(service.call_args.args[2]['entity_id'], [router.HA_MEDIA_PLAYER, router.HA_VOICE_PLAYER])
+
+    def test_watch_music_on_the_board_asks_music_stream(self):
+        for states, notice in (([{'state': 'starting'}, {'state': 'playing'}], False),
+                               ([{'state': 'unknown'}, {'state': 'failed'}], True)):
+            with patch.object(router, 'MUSIC_WATCH_INTERVAL', 0), patch.object(router, 'ha_call') as service, \
+                    patch.object(router, 'http_json', side_effect=states) as fetch:
+                router.watch_music('hẹn hò', router._music_generation, router.HA_VOICE_PLAYER, 'aaaaaa1')
+            self.assertTrue(fetch.call_args.args[0].endswith('/stream-state/aaaaaa1'))
+            self.assertEqual(('tts', 'speak') in [call.args[:2] for call in service.call_args_list], notice)
 
     def test_watch_music_accepts_real_playback(self):
         ours = {'media_content_id': 'http://127.0.0.1:8788/stream/aaaaaa1'}
