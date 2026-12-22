@@ -2,7 +2,7 @@
 
 Micro ESP32-S3 nghe wake word, Home Assistant chuyển giọng nói thành chữ, **voice-router** trên
 Oracle quyết định trả lời, điều khiển nhà hay giao việc cho **Claude Code**. OpenClaw và Ollama
-đã được thay bằng voice-router (chỉ disable, chưa xoá).
+đã được thay bằng voice-router (OpenClaw và Colibri đã xoá ngày 2026-12-22, Ollama còn cài nhưng tắt).
 
 ```
 INMP441 ──I2S──► ESP32-S3 ("Hey Jarvis") ──ESPHome API──► HA Assist pipeline "Trợ lý tiếng Việt" (TV Box)
@@ -35,7 +35,7 @@ voice-router
 | `oracle/stt-proxy/stt_proxy.py` | Server Wyoming STT: Gemini chép lời, Whisper chạy song song làm dự phòng | `/opt/stt-proxy/` |
 | `oracle/vieneu-tts/vieneu_tts.py` | Server Wyoming TTS dùng VieNeu-TTS v3 Nano (giọng Mỹ Duyên) | `/opt/vieneu-tts/` |
 | `oracle/claude-runner/CLAUDE.md` | Bối cảnh và quy tắc cho Claude Code khi chạy bằng giọng nói | `/home/ubuntu/voice-claude/` |
-| `oracle/*.py`, `oracle/*.sh` | Script cũ của giai đoạn OpenClaw/Ollama (tham khảo, rollback) | — |
+| `oracle/claude-wrapper.sh` | Lệnh `claude` cho mọi user, chạy Claude Code dưới user `ubuntu` | `/usr/local/libexec/claude-launch` |
 | `ha/packages/voice_local_vi.yaml`, `ha/custom_sentences/vi/nha.yaml` | Intent local tiếng Việt của HA (điều hoà) | `/config/` của HA |
 | `tvbox/music-stream/` | API tìm và stream nhạc YouTube (Oracle bị YouTube chặn IP), báo loa Bluetooth có đang kết nối không | TV Box `:8788` |
 | `tvbox-speaker.*` | MPD làm cầu nối loa Bluetooth của TV Box | TV Box |
@@ -309,21 +309,12 @@ sudo sed -i 's/^TELEGRAM_ALLOWED_CHATS=.*/TELEGRAM_ALLOWED_CHATS=<chat_id>/' /et
 sudo systemctl restart telegram-bot
 ```
 
-Chỉ một chương trình được nhận tin của bot tại một thời điểm: nếu bật lại OpenClaw thì phải tắt `telegram-bot`.
+Chỉ một chương trình được nhận tin của bot tại một thời điểm.
 
-## Rollback về OpenClaw / Ollama
+## Ollama
 
-Bản cũ còn nguyên, chỉ bị disable. Code cũ xem trong lịch sử git; cấu hình cũ có hậu tố `.bak-<thời gian>` cạnh file gốc
-(`/etc/voice-router.env`, `/etc/systemd/system/voice-router.service`).
-
-```bash
-sudo docker update --restart=unless-stopped oracle-openclaw && sudo docker start oracle-openclaw
-sudo systemctl enable --now ollama           # rồi đặt LOCAL_ENABLED=1 nếu muốn làm fallback cuối
-sudo systemctl disable --now claude-runner   # tắt "Claude ơi"
-```
-
-Muốn HA dùng lại OpenClaw thì phải cài lại Extended OpenAI Conversation (đã gỡ ngày 2026-12-22), thêm entry với Base URL
-`http://100.92.183.123:18789/v1`, API key là gateway token của OpenClaw.
+Vẫn cài trên Oracle nhưng tắt. Muốn dùng làm fallback cuối: `sudo systemctl enable --now ollama`, rồi đặt `LOCAL_ENABLED=1` trong
+`/etc/voice-router.env`.
 
 ## Kết nối HA với voice-router
 

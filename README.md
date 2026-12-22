@@ -49,7 +49,7 @@ Telegram @kevin_openclaw_telegram_bot ──────────────
                                                            └─ LLM + tools HA: Gemini → OpenRouter free → (Claude, đang tắt)
 ```
 
-OpenClaw và Ollama trên Oracle đã được disable (không xoá); cách rollback nằm trong README riêng.
+OpenClaw và Colibri đã xoá ngày 2026-12-22; Ollama trên Oracle còn cài nhưng tắt.
 
 ---
 

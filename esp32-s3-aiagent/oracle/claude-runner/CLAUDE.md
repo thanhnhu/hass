@@ -7,12 +7,12 @@ while you work: decide sensibly, finish the task, and end with a `TÓM TẮT:` l
 - Host: Oracle Cloud Ubuntu VPS (ARM), user `ubuntu` with passwordless sudo. Tailscale IP 100.92.183.123.
 - Home Assistant runs on the TV box at http://100.78.12.116:8123 (not on this VPS).
 - Voice router: `/opt/voice-router/router.py`, service `voice-router`, config `/etc/voice-router.env` (secrets).
-  It is the OpenAI-compatible agent HA calls; new voice abilities are added as tools in `TOOLS` + `run_tool`.
+  It is the Wyoming conversation agent HA calls (port 10310); new voice abilities are added as tools in `TOOLS` + `run_tool`.
   Tests: `cd /opt/voice-router && sudo python3 -B -m unittest test_router` — update and run them after
   every change, before `sudo systemctl restart voice-router`.
 - This runner: `/opt/claude-runner/runner.py`, service `claude-runner`, config `/etc/claude-runner.env` (secrets).
 - Docker: wyoming-whisper (STT), wyoming-piper (TTS), portainer, beszel, overlook.
-- Disabled on purpose, do not delete: container `oracle-openclaw`, service `ollama`, service `colibri`.
+- Disabled on purpose, do not delete: service `ollama`.
 
 ## Rules
 - Never print or copy tokens, API keys or env file contents into answers or logs.
