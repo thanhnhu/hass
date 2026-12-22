@@ -1,9 +1,9 @@
 # Điều hoà Samsung qua Smart IR Hub (climate.dieu_hoa_samsung, phát qua hub IR ESP-12F).
 #
-# Dashboard Remote AirC và giọng nói chỉ nói chuyện với các helper và script bên dưới.
+# Giọng nói (voice-router và câu lệnh local của HA) chỉ dùng các helper và script bên dưới.
 # Helper đồng bộ hai chiều với climate:
 #   helper đổi -> gọi dịch vụ climate;  climate đổi (card climate, script) -> cập nhật helper.
-# IR là một chiều: bấm remote thật thì HA không biết, dùng script.dieuhoa_dong_bo để gửi lại.
+# Bấm remote thật: Smart IR Hub nghe được thì climate và helper đổi theo; lỡ thì dùng script.dieuhoa_dong_bo để gửi lại.
 
 input_boolean:
   dieuhoa_power:
