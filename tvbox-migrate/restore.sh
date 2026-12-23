@@ -18,14 +18,18 @@ PACKAGES=(
     samba smbclient cifs-utils mpd mpc mpv ffmpeg bluez bluez-tools pipewire pipewire-audio pipewire-pulse
     wireplumber libspa-0.2-bluetooth pulseaudio-utils alsa-utils hostapd dnsmasq iw rfkill
     cockpit cockpit-storaged cockpit-packagekit fish python3 rsync zstd
-    mergerfs udevil ntfs-3g smartmontools parted net-tools curl unzip libubootenv-tool
+    mergerfs udevil ntfs-3g smartmontools parted net-tools curl unzip libubootenv-tool speedtest-cli
 )
-# mpd: tvbox-speaker tự chạy mpd riêng. hostapd, dnsmasq: netcfg tự bật khi cần.
-DISABLE=(mpd.service mpd.socket hostapd.service dnsmasq.service)
+# mpd: tvbox-speaker tự chạy mpd riêng. hostapd, dnsmasq: netcfg tự bật khi cần. rsyslog chép trùng nhật ký xuống eMMC.
+# rpcbind, nfs-blkmap: box không dùng NFS.
+DISABLE=(
+    mpd.service mpd.socket hostapd.service dnsmasq.service syslog.socket rsyslog.service
+    rpcbind.socket rpcbind.service nfs-blkmap.service
+)
 ENABLE=(
     containerd docker bluetooth smbd nmbd tailscaled cloudflared beszel-agent music-stream tvbox-speaker
     netcfgd netcfg-web cockpit.socket rclone casaos-gateway casaos-message-bus casaos-user-service
-    casaos-local-storage casaos-app-management casaos devmon@devmon
+    casaos-local-storage casaos-app-management casaos devmon@devmon armbian-zram-config
 )
 META=/var/lib/tvbox-migrate
 
@@ -239,8 +243,22 @@ mkdir -p /etc/systemd/logind.conf.d
 printf '[Login]\nHandlePowerKey=reboot\n' > /etc/systemd/logind.conf.d/90-tvbox-power-key.conf
 # ROM cấp cổng tạm từ 1024 nên có thể chiếm mất cổng 8123, 1883... lúc khởi động. Dùng dải mặc định của Linux như hệ cũ.
 echo 'net.ipv4.ip_local_port_range = 32768 60999' > /etc/sysctl.d/99-tvbox-ports.conf
-# ROM đã tắt dịch vụ armbian-ramlog nhưng file cấu hình của nó vẫn ghi là bật, làm một tác vụ cron của Armbian chuyển nhật
-# ký hệ thống sang RAM: box treo hoặc khởi động lại là mất nhật ký.
+# Nhật ký hệ thống chỉ nằm trong RAM để eMMC đỡ bị ghi (fast-sync.conf của hệ cũ ép ghi xuống eMMC).
+mkdir -p /etc/systemd/journald.conf.d
+rm -f /etc/systemd/journald.conf.d/fast-sync.conf
+cat > /etc/systemd/journald.conf.d/zz-ram-log.conf <<'Y'
+# Nhật ký chỉ nằm trong RAM để eMMC đỡ bị ghi: mất khi khởi động lại hoặc mất điện.
+# Cần giữ nhật ký để tìm lỗi: xoá file này rồi chạy "systemctl restart systemd-journald".
+[Journal]
+Storage=volatile
+RuntimeMaxUse=128M
+RuntimeMaxFileSize=16M
+ForwardToSyslog=no
+RateLimitIntervalSec=30s
+RateLimitBurst=200
+Y
+# ROM đã tắt dịch vụ armbian-ramlog nhưng file cấu hình của nó vẫn ghi là bật, nên một tác vụ cron của Armbian tưởng /var/log
+# nằm trong RAM: khi phân vùng chính đầy 75%, nó xoá trắng các file log.
 if [ -f /etc/default/armbian-ramlog ] && ! systemctl is-enabled -q armbian-ramlog 2>/dev/null; then
     sed -i 's/^ENABLED=true/ENABLED=false/' /etc/default/armbian-ramlog
 fi

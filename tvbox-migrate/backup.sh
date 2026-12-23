@@ -25,7 +25,6 @@ FILES=(
     # Mạng, chia sẻ file, Docker
     /etc/netcfg-web/config.json /var/lib/netcfg-web/tls /etc/default/netcfgd /etc/samba/smb.conf
     /etc/modprobe.d/cfg80211.conf /etc/sysctl.d/98-emmc-lifetime.conf /etc/sysctl.d/99-multihome.conf
-    /etc/systemd/journald.conf.d/fast-sync.conf
     /etc/sysctl.d/99-panic.conf /etc/docker/daemon.json /etc/systemd/system/docker.service.d/override.conf
     /etc/fw_env.config
     # Kho gói của hãng thứ ba
