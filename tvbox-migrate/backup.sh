@@ -9,6 +9,9 @@ set -euo pipefail
 FILES=(
     # Home Assistant, Mosquitto, dữ liệu chung
     /opt/homeassistant/docker-compose.yml /opt/homeassistant/config /DATA
+    # Lịch sử Home Assistant trong RAM (thư mục ha-history/)
+    /usr/local/sbin/ha-history /etc/systemd/system/run-ha_history.mount /etc/systemd/system/ha-history.service
+    /etc/systemd/system/ha-history-save.service /etc/systemd/system/ha-history-save.timer
     # Nhạc và loa Bluetooth
     /opt/music-stream /etc/systemd/system/music-stream.service /etc/systemd/system/tvbox-speaker.service
     /etc/wireplumber/wireplumber.conf.d /etc/mpv/mpv.conf /var/lib/bluetooth /root/.local/state/wireplumber
@@ -70,6 +73,9 @@ main() {
             log "Đã dừng $c"
         fi
     done
+    if [ -x /usr/local/sbin/ha-history ]; then
+        /usr/local/sbin/ha-history save >&2 || log "KHÔNG lưu được lịch sử Home Assistant mới nhất, dùng bản lưu lần trước"
+    fi
     for f in "${FILES[@]}"; do
         if [ -e "$f" ]; then cp -a --parents "$f" "$stage/files/"; else log "THIẾU $f"; echo "$f" >> "$stage/meta/missing"; fi
     done

@@ -1,0 +1,102 @@
+#!/usr/bin/python3
+"""Giữ lịch sử của Home Assistant trong RAM, định kỳ chép xuống eMMC để eMMC đỡ bị ghi.
+
+    ha-history load    eMMC -> RAM: ha-history.service gọi trước khi Docker chạy
+    ha-history save    RAM -> eMMC: gọi lúc tắt máy và mỗi 12 giờ (ha-history-save.timer), không cần dừng Home Assistant
+
+Mất điện hoặc treo máy thì mất lịch sử từ lần save gần nhất (biểu đồ, nhật ký hoạt động, thống kê).
+Cài đặt, automation và thiết bị lưu ở chỗ khác nên không ảnh hưởng.
+
+Cài trên TV Box, đứng ở thư mục này:
+    scp ha-history root@192.168.2.18:/usr/local/sbin/
+    scp *.service *.timer *.mount root@192.168.2.18:/etc/systemd/system/
+rồi trên box, trong /opt/homeassistant:
+    chmod 755 /usr/local/sbin/ha-history
+    docker compose stop
+    systemctl daemon-reload && systemctl enable --now ha-history ha-history-save.timer
+    docker-compose.yml, thêm vào volumes:              - /run/ha_history:/history
+    config/configuration.yaml, thêm vào recorder:      db_url: sqlite:////history/home-assistant_v2.db
+    docker compose up -d
+
+Quay lại ghi thẳng xuống eMMC:
+    docker compose stop
+    systemctl disable --now ha-history ha-history-save.timer      (tự lưu lần cuối)
+    bỏ dòng db_url rồi docker compose up -d
+"""
+import fcntl
+import os
+import sqlite3
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+
+RAM = Path("/run/ha_history/home-assistant_v2.db")
+DISK = Path("/opt/homeassistant/config/home-assistant_v2.db")
+# Dấu của bản trên eMMC ở lần nạp hoặc lưu gần nhất. Khác đi là có chương trình khác đã ghi vào bản đó.
+MARK = RAM.with_name("mark")
+
+
+def disk_mark():
+    if Path(f"{DISK}-wal").exists():
+        return "wal"
+    if not DISK.exists():
+        return "none"
+    info = DISK.stat()
+    return f"{info.st_ino} {info.st_size} {info.st_mtime_ns}"
+
+
+def copy(source, target):
+    """Chép nguyên vẹn kể cả khi Home Assistant đang ghi vào `source`. Trả về file mới, đã kiểm tra, nằm cạnh `target`."""
+    new = Path(f"{target}.new")
+    new.unlink(missing_ok=True)
+    with closing(sqlite3.connect(source)) as old_db, closing(sqlite3.connect(new)) as new_db:
+        old_db.backup(new_db)
+        # Ở chế độ WAL, chỉ mở bản trên eMMC ra đọc cũng để lại file -wal, và lần save sau sẽ từ chối
+        new_db.execute("pragma journal_mode=delete")
+        result = new_db.execute("pragma quick_check").fetchone()[0]
+    if result != "ok":
+        sys.exit(f"Bản chép từ {source} bị hỏng: {result}")
+    with open(new, "rb") as file:
+        os.fsync(file.fileno())
+    return new
+
+
+def load():
+    if RAM.exists():
+        return print("Lịch sử đã có trong RAM, không nạp đè")
+    if DISK.exists():
+        copy(DISK, RAM).replace(RAM)
+    mark = disk_mark()
+    if mark == "wal":
+        sys.exit(f"{DISK} đang được dùng trực tiếp: kiểm tra db_url trong configuration.yaml")
+    MARK.write_text(mark)
+    print("Đã nạp lịch sử vào RAM" if RAM.exists() else "Chưa có lịch sử cũ, Home Assistant sẽ tạo mới")
+
+
+def save():
+    if not RAM.exists():
+        return print("Chưa có lịch sử trong RAM")
+    if not MARK.exists() or MARK.read_text() != disk_mark():
+        sys.exit(f"Không lưu, để khỏi ghi đè lịch sử tốt: {DISK} không phải bản đã nạp vào RAM")
+    new = copy(RAM, DISK)
+    if DISK.exists() and new.stat().st_size < DISK.stat().st_size / 2:
+        kept = f"{DISK}.{time.strftime('%Y%m%d-%H%M%S')}"
+        os.link(DISK, kept)
+        print(f"Lịch sử nhỏ đi hơn một nửa, giữ lại bản cũ ở {kept}")
+    new.replace(DISK)
+    MARK.write_text(disk_mark())
+    print(f"Đã lưu lịch sử xuống eMMC: {DISK.stat().st_size / 1e6:.1f} MB")
+
+
+def main():
+    actions = {"load": load, "save": save}
+    if len(sys.argv) != 2 or sys.argv[1] not in actions:
+        sys.exit(__doc__)
+    with open(RAM.with_name("lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        actions[sys.argv[1]]()
+
+
+if __name__ == "__main__":
+    main()

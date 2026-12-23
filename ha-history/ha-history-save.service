@@ -1,0 +1,7 @@
+[Unit]
+Description=Lưu lịch sử Home Assistant từ RAM xuống eMMC
+After=ha-history.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ha-history save

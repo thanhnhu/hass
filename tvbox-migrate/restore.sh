@@ -33,6 +33,12 @@ ENABLE=(
 )
 META=/var/lib/tvbox-migrate
 
+# Chỉ có trong bản sao lưu làm sau 2026-12-23, khi lịch sử Home Assistant chuyển sang RAM (thư mục ha-history/)
+add_ha_history() {
+    if [ -f /etc/systemd/system/ha-history.service ]; then ENABLE+=(ha-history ha-history-save.timer); fi
+}
+add_ha_history
+
 log() { echo "== $*"; }
 die() { echo "LỖI: $*" >&2; exit 1; }
 live() { [ -d /run/systemd/system ]; }
@@ -191,6 +197,7 @@ done | (umask 077; tar -C / --null -T - -czf "$saved")
 keys="$(cat /root/.ssh/authorized_keys 2>/dev/null || true)"
 # Chuyển từng file thay vì chép cả cây: khi chạy thử trên RAM không tốn chỗ hai lần
 rsync -aHAXK --numeric-ids --remove-source-files ./ /
+add_ha_history
 keys="$keys
 $(cat /root/.ssh/authorized_keys)"
 printf '%s\n' "$keys" | awk 'NF && !seen[$0]++' > /root/.ssh/authorized_keys

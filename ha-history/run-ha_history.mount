@@ -1,0 +1,9 @@
+[Unit]
+Description=RAM chứa lịch sử Home Assistant
+
+[Mount]
+What=tmpfs
+Where=/run/ha_history
+Type=tmpfs
+# Có giới hạn, để lịch sử phình to bất thường không làm đầy /run
+Options=size=256M,mode=0700

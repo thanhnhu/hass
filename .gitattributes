@@ -1,0 +1,3 @@
+# Chạy trên Linux: giữ LF kể cả khi tải mã nguồn về Windows
+*.sh text eol=lf
+ha-history/* text eol=lf

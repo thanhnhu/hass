@@ -20,8 +20,11 @@ Không build trên máy Windows này và không dùng WSL (kể cả `wsl -d Deb
 - Chạy bằng Docker Compose **ngoài CasaOS**, không dùng giao diện CasaOS để cập nhật hay gỡ HA:
   `/opt/homeassistant/docker-compose.yml`, config ở `/opt/homeassistant/config`, container `homeassistant`.
 - Cập nhật: `ssh root@192.168.2.18 'cd /opt/homeassistant && docker compose pull && docker compose up -d'`.
-  Trước khi nâng cấp lớn: `docker compose stop`, tar thư mục `config` vào `/opt/homeassistant/backups/`.
+  Trước khi nâng cấp lớn: `docker compose stop`, `ha-history save`, tar thư mục `config` vào `/opt/homeassistant/backups/`.
+- Lịch sử (biểu đồ, nhật ký hoạt động) nằm trong RAM: `/run/ha_history/home-assistant_v2.db`. Dịch vụ `ha-history` chép xuống
+  `config/home-assistant_v2.db` mỗi 12 giờ và khi tắt máy, nên file trong `config` có thể cũ đến 12 giờ. Mã nguồn: `ha-history/`.
 - Log chi tiết ở `/opt/homeassistant/config/home-assistant.log` (log của container rất ít).
+  Nhật ký hệ thống của box (`journalctl`) chỉ nằm trong RAM, mất khi khởi động lại.
 - Trợ lý giọng nói nối tới voice-router qua integration Wyoming (`conversation.voice_router`, `100.92.183.123:10310`).
 - Điều hoà: `ar-smart-ir/ha-package-dieuhoa.yaml` (chép vào `/opt/homeassistant/config/packages/dieuhoa.yaml`), điều khiển `climate.dieu_hoa_samsung`.
 - Mọi thiết bị IR (điều hoà, quạt, TV) dùng integration **Smart IR Hub** (`custom_components/smart_ir_hub`, mã nguồn `d:\Working\Projects\ha-smart-ir-hub`).

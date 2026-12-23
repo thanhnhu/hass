@@ -20,6 +20,7 @@ Quy ước build và vận hành Home Assistant: [CLAUDE.md](CLAUDE.md).
 | [`tuya-s06-ir-esphome/`](tuya-s06-ir-esphome/README.md) | Hub IR cho quạt và TV phòng khách: Tuya S06 chạy ESPHome | `esphome-s06-ir` |
 | `ar-smart-ir/` | Package điều hoà cho HA và bộ mã quạt Mitsubishi (tên thư mục có từ thời AR Smart IR) | — |
 | `tvbox-migrate/` | Sao lưu và khôi phục cấu hình TV Box (Home Assistant, CasaOS, Tailscale, loa…) khi cài lại hệ điều hành. Cách dùng ở đầu mỗi script | TV Box |
+| `ha-history/` | Giữ lịch sử Home Assistant trong RAM, chép xuống eMMC mỗi 12 giờ và khi tắt máy. Cách cài và cách bỏ ở đầu file `ha-history` | TV Box |
 | [`proxmox/network-failover/`](proxmox/network-failover/README.md) | Chuyển mạng dự phòng cho Proxmox | — |
 
 Không còn dùng, giữ để tham khảo: [`esp32-s3/`](esp32-s3/README.md) (firmware IR thử nghiệm) và

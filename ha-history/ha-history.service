@@ -1,0 +1,15 @@
+[Unit]
+Description=Lịch sử Home Assistant trong RAM (nạp lúc khởi động, lưu xuống eMMC lúc tắt máy)
+RequiresMountsFor=/run/ha_history /opt/homeassistant
+# Nạp xong Docker mới chạy. Lúc tắt máy thì ngược lại: Docker dừng hẳn rồi mới lưu.
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ha-history load
+ExecStop=/usr/local/sbin/ha-history save
+TimeoutStartSec=60
+
+[Install]
+WantedBy=docker.service

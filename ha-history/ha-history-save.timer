@@ -1,0 +1,9 @@
+[Unit]
+Description=Lưu lịch sử Home Assistant xuống eMMC mỗi 12 giờ
+
+[Timer]
+# Sau giờ Home Assistant dọn lịch sử cũ (04:12)
+OnCalendar=*-*-* 05,17:00
+
+[Install]
+WantedBy=timers.target
