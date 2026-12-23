@@ -6,7 +6,7 @@
 
 | Máy | Chạy gì |
 |---|---|
-| TV Box `192.168.2.18` | Home Assistant, Mosquitto, loa Bluetooth, music-stream |
+| TV Box `192.168.2.18` (Armbian) | Home Assistant, Mosquitto, loa Bluetooth, music-stream |
 | VPS Oracle `100.92.183.123` | voice-router, claude-runner, stt-proxy, Whisper, Piper, VieNeu-TTS, bot Telegram; build firmware |
 
 Quy ước build và vận hành Home Assistant: [CLAUDE.md](CLAUDE.md).
@@ -19,6 +19,7 @@ Quy ước build và vận hành Home Assistant: [CLAUDE.md](CLAUDE.md).
 | `esp-12f/` | Hub IR cho điều hoà phòng ngủ, kèm cảm biến nhiệt độ và độ ẩm | `esphome-hub-ir`, `192.168.2.4` |
 | [`tuya-s06-ir-esphome/`](tuya-s06-ir-esphome/README.md) | Hub IR cho quạt và TV phòng khách: Tuya S06 chạy ESPHome | `esphome-s06-ir` |
 | `ar-smart-ir/` | Package điều hoà cho HA và bộ mã quạt Mitsubishi (tên thư mục có từ thời AR Smart IR) | — |
+| `tvbox-migrate/` | Sao lưu và khôi phục cấu hình TV Box (Home Assistant, CasaOS, Tailscale, loa…) khi cài lại hệ điều hành. Cách dùng ở đầu mỗi script | TV Box |
 | [`proxmox/network-failover/`](proxmox/network-failover/README.md) | Chuyển mạng dự phòng cho Proxmox | — |
 
 Không còn dùng, giữ để tham khảo: [`esp32-s3/`](esp32-s3/README.md) (firmware IR thử nghiệm) và
