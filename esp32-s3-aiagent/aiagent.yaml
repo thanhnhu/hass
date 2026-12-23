@@ -80,6 +80,11 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  # A song is on the board speaker, playing or paused.
+  - id: song_loaded
+    type: bool
+    restore_value: no
+    initial_value: 'false'
   # A song is loaded on the board speaker, and a conversation or an announcement paused it.
   - id: music_active
     type: bool
@@ -189,11 +194,13 @@ media_player:
     # After an announcement the player goes back to idle, or to the song under it (playing or paused).
     on_idle:
       - lambda: |-
+          id(song_loaded) = false;
           id(music_active) = false;
           id(music_paused) = false;
       - script.execute: announcement_done
     on_play:
       - lambda: |-
+          id(song_loaded) = true;
           id(music_active) = true;
           id(music_requested) = false;
       - script.execute: announcement_done
@@ -204,6 +211,13 @@ media_player:
           then:
             - script.execute: pause_music
     on_pause:
+      # "Pause" pressed in Home Assistant while no song is loaded; easy to do, because HA shows this player as
+      # playing while the assistant speaks. ESPHome then ignores "stop" and every new song until it gets "play".
+      - if:
+          condition:
+            lambda: return !id(song_loaded);
+          then:
+            - media_player.play: board_player
       # Paused by hand in Home Assistant, not by a conversation: it stays paused.
       - lambda: if (!id(music_paused)) id(music_active) = false;
       - script.execute: announcement_done

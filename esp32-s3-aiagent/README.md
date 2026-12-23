@@ -51,8 +51,8 @@ ssh oracle 'cd ~/build/esp32-s3-aiagent-2026.9.1 && ~/esphome-2026.9.1-venv/bin/
 ```
 
 Đang dùng ESPHome **2026.9.1**. Bản 2026.12.1 (`~/esphome-venv`) cũng build được nhưng chuyển sang ESP-IDF 6, chưa nạp thử.
-Bản lùi trong thư mục build: `rollback-before-greeting.ota.bin` (trước khi có câu "Dạ, em nghe" giọng Mỹ Duyên).
-Nạp: `esphome upload aiagent.yaml --file rollback-before-greeting.ota.bin --device 192.168.2.13`.
+Bản lùi trong thư mục build: `rollback-before-pause-fix.ota.bin` (bản chạy đến 2026-12-23, trước khi sửa lỗi kẹt tạm dừng).
+Nạp: `esphome upload aiagent.yaml --file rollback-before-pause-fix.ota.bin --device 192.168.2.13`.
 
 IP do DHCP cấp và đã đổi qua lại giữa `.12` và `.13` (MAC `30:30:F9:5B:C4:88`); nên đặt DHCP reservation trên
 router. Đổi IP làm HA mất board, mà không có HA thì board **không nghe wake word**. Nếu OTA báo `No route to host`,
@@ -207,7 +207,11 @@ Test trên máy Windows: `cd oracle/voice-router && PYTHONIOENCODING=utf-8 pytho
 - **Chọn loa**: trước mỗi bài router hỏi `/speaker` của music-stream (đọc trạng thái kết nối từ BlueZ, địa chỉ loa lấy trong
   `mpd.conf`). Loa Bluetooth chưa kết nối thì phát ra loa trên board và nói thêm "Loa Bluetooth chưa kết nối nên em phát ở
   loa này."; không hỏi được thì vẫn dùng loa Bluetooth. Loa còn lại được dừng trước để hai bài không chạy cùng lúc.
-- Loa board không báo vị trí đang phát, nên khi nhạc ra loa này router theo dõi qua `/stream-state/<id>` của music-stream.
+- Loa board không báo vị trí đang phát, nên khi nhạc ra loa này router theo dõi qua `/stream-state/<id>` của music-stream
+  (`playing` chỉ có hiệu lực trong lúc luồng đang chạy, để bài vừa nghe xong không bị tưởng là đang phát lại).
+- **Tạm dừng loa board khi không có bài nào**: HA hiện loa này là "đang phát" cả khi trợ lý đang nói, nên dễ bấm nhầm. ESPHome
+  khi đó kẹt ở `paused`, bỏ qua cả lệnh dừng lẫn mọi bài sau (gặp ngày 2026-12-23). Firmware tự gửi "play" để thoát ra;
+  firmware cũ thì gọi `media_player.media_stop` rồi `media_player.media_play`.
 - music-stream cần tài khoản hệ thống thật (`useradd --system --no-create-home --shell /usr/sbin/nologin music-stream`):
   D-Bus từ chối tài khoản tạm của `DynamicUser`, khi đó `/speaker` không đọc được BlueZ.
   Test: `cd tvbox/music-stream && python3 -B -m unittest test_music_stream`.

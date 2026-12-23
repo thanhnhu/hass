@@ -20,7 +20,7 @@ ID_RE = re.compile(r"[A-Za-z0-9_-]{6,20}")
 MPD_CONF = os.environ.get("MPD_CONF", "/DATA/AppData/tvbox-speaker/mpd.conf")
 SINK_RE = re.compile(r'sink\s+"bluez_output\.((?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2})')
 STREAMS_REMEMBERED = 20
-# First id of a /stream request -> "starting", "playing" (audio is being delivered) or "failed".
+# First id of a /stream request -> {"state": "starting", "playing" (audio is being delivered), "ended" or "failed"}.
 _streams = {}
 
 
@@ -42,11 +42,14 @@ def speaker_connected():
     return connected
 
 
-def remember_stream(video_id, state):
+def remember_stream(video_id):
+    """State of a new stream, for the caller to keep up to date. An older stream of the same song keeps its own,
+    so its end does not hide the new one."""
     _streams.pop(video_id, None)
-    _streams[video_id] = state
+    stream = _streams[video_id] = {"state": "starting"}
     while len(_streams) > STREAMS_REMEMBERED:
         _streams.pop(next(iter(_streams)))
+    return stream
 
 
 def clean_stale_extracts():
@@ -138,7 +141,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/speaker":
             return self.send_json(200, {"connected": speaker_connected()})
         if url.path.startswith("/stream-state/"):
-            return self.send_json(200, {"state": _streams.get(url.path.split("/")[2], "unknown")})
+            return self.send_json(200, {"state": _streams.get(url.path.split("/")[2], {}).get("state", "unknown")})
         if url.path == "/search":
             query = urllib.parse.parse_qs(url.query).get("q", [""])[0].strip()
             if not query:
@@ -157,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
         video_ids = [item for item in video_ids if ID_RE.fullmatch(item)][:CANDIDATES]
         if not video_ids:
             return self.send_json(400, {"error": "bad id"})
-        remember_stream(video_ids[0], "starting")
+        state = remember_stream(video_ids[0])
         for attempt, video_id in enumerate(video_ids, start=1):
             processes = start_pipeline(video_id)
             chunk = first_audio(processes[1])
@@ -166,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"stream {video_id} produced no audio (attempt {attempt}/{len(video_ids)})", flush=True)
                 continue
             print(f"stream {video_id} playing (attempt {attempt}/{len(video_ids)})", flush=True)
-            remember_stream(video_ids[0], "playing")
+            state["state"] = "playing"
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
             self.end_headers()
@@ -178,8 +181,10 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             finally:
                 stop_pipeline(processes)
+                # Otherwise the next request for this song looks answered before anybody has fetched it.
+                state["state"] = "ended"
             return
-        remember_stream(video_ids[0], "failed")
+        state["state"] = "failed"
         self.send_json(404, {"error": "no playable source"})
 
 

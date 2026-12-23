@@ -35,22 +35,31 @@ class SpeakerTests(unittest.TestCase):
 
 class StreamStateTests(unittest.TestCase):
     def play(self, chunks):
-        """Run Handler.stream with one fake pipeline per candidate; each delivers the given first chunk."""
+        """Run Handler.stream with one fake pipeline per candidate; each delivers the given first chunk.
+        Returns the state while the audio is sent (None if there was none) and the state afterwards."""
         handler = MagicMock()
+        during = []
+        handler.wfile.write.side_effect = lambda chunk: during.append(music_stream._streams["aaaaaa1"]["state"])
         encoders = [MagicMock(stdout=MagicMock(read=MagicMock(return_value=b""))) for _ in chunks]
         with patch.object(music_stream, "start_pipeline", side_effect=[(MagicMock(), item) for item in encoders]), \
                 patch.object(music_stream, "first_audio", side_effect=chunks), patch.object(music_stream, "stop_pipeline"):
             music_stream.Handler.stream(handler, ["aaaaaa1", "bbbbbb2"][:len(chunks)])
-        return music_stream._streams["aaaaaa1"]
+        return (during or [None])[0], music_stream._streams["aaaaaa1"]["state"]
 
     def test_state_follows_the_audio(self):
-        self.assertEqual(self.play([b"mp3"]), "playing")
-        self.assertEqual(self.play([b"", b"mp3"]), "playing")
-        self.assertEqual(self.play([b"", b""]), "failed")
+        self.assertEqual(self.play([b"mp3"]), ("playing", "ended"))
+        self.assertEqual(self.play([b"", b"mp3"]), ("playing", "ended"))
+        self.assertEqual(self.play([b"", b""]), (None, "failed"))
+
+    def test_end_of_an_older_stream_does_not_hide_the_new_one(self):
+        old, new = music_stream.remember_stream("aaaaaa1"), music_stream.remember_stream("aaaaaa1")
+        new["state"] = "playing"
+        old["state"] = "ended"
+        self.assertEqual(music_stream._streams["aaaaaa1"]["state"], "playing")
 
     def test_only_recent_streams_are_remembered(self):
         for number in range(music_stream.STREAMS_REMEMBERED + 5):
-            music_stream.remember_stream(f"video{number:03d}", "playing")
+            music_stream.remember_stream(f"video{number:03d}")
         self.assertEqual(len(music_stream._streams), music_stream.STREAMS_REMEMBERED)
 
 
